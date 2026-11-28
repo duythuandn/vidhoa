@@ -15,7 +15,7 @@ jobs:
       - run: npm install
       - env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-        run: npm run dist:mac
+        run: npm run dist:mac -- --publish never
       - uses: actions/upload-artifact@v4
         with:
           name: VidHoa-mac
@@ -29,7 +29,7 @@ jobs:
         with:
           node-version: 22
       - run: npm install
-      - run: npm run dist:win
+      - run: npm run dist:win -- --publish never
       - uses: actions/upload-artifact@v4
         with:
           name: VidHoa-windows
