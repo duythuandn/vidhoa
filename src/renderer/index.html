@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' https: http: data: file:; style-src 'self' 'unsafe-inline'; script-src 'self'">
+<title>VidHoa</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div id="app">
+  <aside id="sidebar">
+    <div class="brand">
+      <img class="brand-mark" src="logo.png" alt="VidHoa">
+      <span class="brand-name">VidHoa</span>
+    </div>
+    <nav>
+      <button class="nav-item active" data-view="home"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.8 12 3l9 7.8"/><path d="M5.5 9.5V21h13V9.5"/><path d="M9.5 21v-6h5v6"/></svg>Trang chủ</button>
+      <button class="nav-item" data-view="browser"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3c2.7 2.6 4 5.6 4 9s-1.3 6.4-4 9c-2.7-2.6-4-5.6-4-9s1.3-6.4 4-9Z"/></svg>Lướt web</button>
+      <button class="nav-item" data-view="library"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>Thư viện</button>
+      <button class="nav-item" data-view="authors"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="3.6"/><path d="M5 20.2c.8-3.4 3.6-5.2 7-5.2s6.2 1.8 7 5.2"/></svg>Tác giả</button>
+      <button class="nav-item" data-view="queue"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v11"/><path d="m6.5 9.5 5.5 5.5 5.5-5.5"/><path d="M4 20h16"/></svg>Hàng đợi tải <span id="queue-badge" class="badge hidden"></span></button>
+      <button class="nav-item" data-view="history"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg>Lịch sử</button>
+    </nav>
+    <div class="side-spacer"></div>
+    <button class="nav-item" data-view="settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h8"/><path d="M18 7h2"/><circle cx="15" cy="7" r="2.2"/><path d="M4 17h2"/><path d="M12 17h8"/><circle cx="9" cy="17" r="2.2"/></svg>Cài đặt</button>
+    <div class="side-foot"><span class="status-dot"></span><span>Không cần đăng nhập</span><span class="side-ver">v1.9.27</span></div>
+  </aside>
+
+  <main id="main">
+    <!-- TRANG CHỦ -->
+    <section class="view active" id="view-home">
+      <div class="paste-bar">
+        <input id="paste-input" type="text" placeholder="Dán link Douyin, Bilibili, Xiaohongshu, Kuaishou... hoặc link trang tác giả / bộ sưu tập">
+        <button id="paste-btn" class="btn-primary">↓ Kéo về</button>
+      </div>
+      <div id="probe-result"></div>
+      <div class="author-banner">
+        <img class="author-avatar" src="author.jpg" alt="">
+        <div class="author-meta">
+          <div class="author-name">Tiến Thuận</div>
+          <div class="author-sub">Tác giả của VidHoa · facebook.com/tienthuan.official</div>
+        </div>
+        <button class="btn-quiet" id="author-profile-btn">Profile</button>
+        <button class="btn-primary" id="author-fb-btn">Facebook</button>
+      </div>
+      <h2 class="section-title">Nguồn tải</h2>
+      <div class="src-grid" id="src-grid">
+        <button class="src-card" data-src="catalog"><span class="src-tile">B</span><span class="src-name">Bilibili</span><span class="src-tag">Trong app</span></button>
+        <button class="src-card" data-src="web:https://www.douyin.com/jingxuan"><span class="src-tile">D</span><span class="src-name">Douyin</span><span class="src-tag">Lướt web</span></button>
+        <button class="src-card" data-src="xhs-blocked"><span class="src-tile">X</span><span class="src-name">Xiaohongshu</span><span class="src-tag">Khách bị chặn</span></button>
+        <button class="src-card" data-src="web:https://www.kuaishou.com/new-reco"><span class="src-tile">K</span><span class="src-name">Kuaishou</span><span class="src-tag">Lướt web</span></button>
+        <button class="src-card" data-src="web:https://www.tiktok.com/"><span class="src-tile">T</span><span class="src-name">TikTok</span><span class="src-tag">Lướt web</span></button>
+        <button class="src-card" data-src="paste"><span class="src-tile">YT</span><span class="src-name">YouTube</span><span class="src-tag">Dán link</span></button>
+        <button class="src-card" data-src="paste"><span class="src-tile">W</span><span class="src-name">Weibo</span><span class="src-tag">Dán link</span></button>
+        <button class="src-card" data-src="paste"><span class="src-tile">A</span><span class="src-name">AcFun</span><span class="src-tag">Dán link</span></button>
+        <button class="src-card" data-src="paste"><span class="src-tile">Te</span><span class="src-name">Tencent Video</span><span class="src-tag">Dán link</span></button>
+        <button class="src-card" data-src="paste"><span class="src-tile">iQ</span><span class="src-name">iQIYI</span><span class="src-tag">Dán link</span></button>
+        <button class="src-card" data-src="paste"><span class="src-tile">M</span><span class="src-name">MGTV</span><span class="src-tag">Dán link</span></button>
+        <button class="src-card" data-src="paste"><span class="src-tile">Y</span><span class="src-name">Youku</span><span class="src-tag">Dán link</span></button>
+        <button class="src-card" data-src="hgcat"><span class="src-tile">H</span><span class="src-name">Hongguo · Hồng Quả</span><span class="src-tag">Trong app</span></button>
+      </div>
+
+      <h2 class="section-title" id="hg-section">Phim ngắn Hongguo <span class="muted" style="font-size:12px;font-weight:400">红果短剧 · mỗi bộ mở miễn phí 5 tập đầu, không cần đăng nhập</span></h2>
+      <div id="hg-grid" class="poster-grid"><p class="empty">Đang tải danh sách Hongguo…</p></div>
+      <h2 class="section-title">Kho phim bộ Bilibili — bấm vào bộ là tải cả bộ</h2>
+      <div class="cat-tabs" id="cat-tabs">
+        <button data-t="2" class="sel">Phim bộ</button>
+        <button data-t="4">Hoạt hình</button>
+        <button data-t="1">Điện ảnh</button>
+        <button data-t="3">Tài liệu</button>
+        <button data-t="7">Show</button>
+      </div>
+      <div id="catalog-grid" class="cat-grid"><p class="empty">Đang tải kho phim...</p></div>
+      <button class="btn-quiet hidden" id="cat-more">Xem thêm</button>
+      <h2 class="section-title">Video đang hot trên Bilibili — bấm vào là tải luôn</h2>
+      <div id="popular-grid" class="video-grid"><p class="empty">Đang tải video hot...</p></div>
+      <button class="btn-quiet hidden" id="pop-more">Xem thêm video hot</button>
+      <h2 class="section-title">Bộ phim đã kéo về</h2>
+      <div id="home-series" class="poster-row"></div>
+      <h2 class="section-title">Tác giả đang theo dõi</h2>
+      <div id="home-authors" class="author-row"></div>
+      <h2 class="section-title">Đang tải</h2>
+      <div id="home-downloading"></div>
+    </section>
+
+    <!-- LƯỚT WEB (phiên khách, không đăng nhập) -->
+    <section class="view" id="view-browser">
+      <div class="browser-wrap">
+        <div class="browser-bar">
+          <button class="btn-quiet" data-site="https://www.douyin.com/">Douyin</button>
+          <button class="btn-quiet" data-site="https://www.tiktok.com/">TikTok</button>
+          <button class="btn-quiet" data-site="https://hongguoduanju.com">Hongguo</button>
+          <button class="btn-quiet" data-site="https://www.kuaishou.com/">Kuaishou</button>
+          <button class="btn-quiet" data-site="https://www.bilibili.com/">Bilibili</button>
+          <button class="btn-quiet" id="bw-back">‹</button>
+          <button class="btn-quiet" id="bw-fwd">›</button>
+          <button class="btn-quiet" id="bw-reload">⟳</button>
+          <input id="bw-url" type="text" placeholder="Địa chỉ trang...">
+          <button class="btn-quiet" id="bw-go">Đi</button>
+          <button class="btn-primary" id="bw-grab">⬇ Tải video ở trang này</button>
+          <button class="btn-quiet" id="bw-fresh" title="Xoá sạch cookie khách và lướt lại từ đầu như một khách mới — các trang hay nới lỏng cho khách mới hơn">↺ Phiên khách mới</button>
+        </div>
+        <div id="browse-result"></div>
+        <webview id="guest-webview" src="https://www.douyin.com/" partition="persist:guest" useragent="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"></webview>
+        <p class="muted small" style="margin-top:8px">Lướt như khách — KHÔNG cần đăng nhập. Mở đúng trang video rồi bấm "Tải video ở trang này", app tự dùng cookie khách của phiên lướt để tải.</p>
+      </div>
+    </section>
+
+    <!-- CHI TIẾT BỘ / KÊNH -->
+    <section class="view" id="view-series">
+      <button class="btn-quiet" id="series-back">‹ Quay lại</button>
+      <div id="series-head"></div>
+      <h2 class="section-title" id="series-list-title">Danh sách tập</h2>
+      <div id="series-grid" class="episode-grid"></div>
+      <div class="series-foot">
+        <span id="series-selected">Đã chọn 0 tập</span>
+        <button class="btn-primary" id="series-download-selected">Tải các tập đã chọn</button>
+      </div>
+    </section>
+
+    <!-- THƯ VIỆN -->
+    <section class="view" id="view-library">
+      <div class="view-head"><h2>Thư viện</h2><input id="library-search" type="text" placeholder="Tìm trong thư viện..."><button class="btn-quiet" id="open-dir-btn">Mở thư mục tải</button></div>
+      <div id="library-grid" class="lib-grid"></div>
+    </section>
+
+    <!-- TÁC GIẢ -->
+    <section class="view" id="view-authors">
+      <div class="view-head"><h2>Tác giả đang theo dõi</h2></div>
+      <div id="authors-list"></div>
+    </section>
+
+    <!-- HÀNG ĐỢI -->
+    <section class="view" id="view-profile">
+      <div id="profile-box"></div>
+    </section>
+    <section class="view" id="view-queue">
+      <div class="view-head"><h2>Hàng đợi tải</h2><span id="queue-summary" class="muted"></span></div>
+      <div id="queue-list"></div>
+    </section>
+
+    <!-- LỊCH SỬ -->
+    <section class="view" id="view-history">
+      <div class="view-head"><h2>Lịch sử</h2><button class="btn-quiet" id="history-clear" style="margin-left:auto">Xoá tất cả</button></div>
+      <div id="history-list"></div>
+    </section>
+
+    <!-- CÀI ĐẶT -->
+    <section class="view" id="view-settings">
+      <div class="view-head"><h2>Cài đặt</h2></div>
+      <div class="settings-card">
+        <div class="set-row">
+          <div class="set-info"><div class="set-title">Giao diện</div><div class="set-desc">Sáng, tối hoặc tự theo chế độ của máy</div></div>
+          <div class="seg" id="set-theme"><button data-t="dark">Tối</button><button data-t="light">Sáng</button><button data-t="system">Theo máy</button></div>
+        </div>
+        <div class="set-row">
+          <div class="set-info"><div class="set-title">Thư mục tải về</div><div class="set-desc">Nơi lưu các video đã tải</div></div>
+          <div class="set-ctl"><input id="set-dir" type="text" readonly><button class="btn-quiet" id="set-dir-pick">Chọn...</button></div>
+        </div>
+        <div class="set-row">
+          <div class="set-info"><div class="set-title">Chất lượng mặc định</div><div class="set-desc">Độ phân giải ưu tiên khi tải (nếu nguồn có)</div></div>
+          <div class="seg" id="set-quality"><button data-q="480">480p</button><button data-q="720">720p</button><button data-q="1080">1080p</button><button data-q="2160">4K</button></div>
+        </div>
+        <div class="set-row">
+          <div class="set-info"><div class="set-title">Số video tải cùng lúc</div><div class="set-desc">Tải song song nhiều video trong hàng đợi</div></div>
+          <div class="seg" id="set-concurrency"><button data-c="1">1</button><button data-c="2">2</button><button data-c="3">3</button><button data-c="4">4</button><button data-c="5">5</button></div>
+        </div>
+        <div class="set-row">
+          <div class="set-info"><div class="set-title">Hướng dẫn cài đặt</div><div class="set-desc">File hướng dẫn cài app trên máy khách (tránh bị Apple chặn) — cũng là file đóng gói sẵn trong app</div></div>
+          <div class="set-ctl"><button class="btn-quiet" id="set-guide" style="flex:1">Mở hướng dẫn</button></div>
+        </div>
+        <div class="set-row">
+          <div class="set-info"><div class="set-title">Tác giả</div><div class="set-desc">VidHoa được làm bởi Tiến Thuận</div></div>
+          <div class="set-ctl"><button class="btn-quiet" id="set-author-fb" style="flex:1">Facebook · Tiến Thuận</button></div>
+        </div>
+        <div class="set-foot"><span class="muted">Mọi thay đổi có hiệu lực và được lưu ngay, không cần bấm lưu.</span><span id="set-msg" class="muted"></span></div>
+      </div>
+    </section>
+  </main>
+</div>
+<div id="toast" class="hidden"></div>
+<script src="app.js"></script>
+</body>
+</html>

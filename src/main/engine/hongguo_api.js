@@ -1,0 +1,1216 @@
+'use strict';
+// Hongguo App-API (kênh app Android chính thức của Hongguo / com.phoenix.read):
+// đăng ký một thiết bị khách ẩn danh, ký yêu cầu theo đúng giao thức của app,
+// lấy mô hình phát (video_model) của từng tập -> URL file + spade_a ->
+// suy ra khoá CENC ngay trên máy -> ffmpeg giải mã khi tải.
+// Đây là đường tải DUY NHẤT lấy được hình thật của các bộ bật protectedPlayback:
+// file trên CDN là MP4 mã hoá CENC (encv/sinf/schm=cenc — đã soi cấu trúc file
+// 28/11/2026), không phải "xáo trộn"; thiếu khoá thì giải mã ra hình rác.
+// Toàn bộ thuật toán ký (SM3, Gorgon, Helios, Argus 551, Ladon) và suy khoá
+// spade_a đã đối chiếu khớp 100% với các vector kiểm chứng công khai.
+const crypto = require('node:crypto');
+const zlib = require('node:zlib');
+const fs = require('node:fs');
+
+// ---------- byte helpers ----------
+const u32 = (v) => v >>> 0;
+function le32(v) { const b = Buffer.alloc(4); b.writeUInt32LE(u32(v)); return b; }
+function be32(v) { const b = Buffer.alloc(4); b.writeUInt32BE(u32(v)); return b; }
+function md5raw(buf) { return crypto.createHash('md5').update(buf).digest(); }
+function rol32(v, n) { n &= 31; v = u32(v); return n === 0 ? v : u32((v << n) | (v >>> (32 - n))); }
+function reverseBits(v) { let r = 0; for (let i = 0; i < 8; i++) r = (r << 1) | ((v >>> i) & 1); return r & 0xff; }
+const MASK64 = (1n << 64n) - 1n;
+function ror64(v, n) { n = BigInt(n) & 63n; v &= MASK64; return n === 0n ? v : ((v >> n) | (v << (64n - n))) & MASK64; }
+function rol64(v, n) { n = BigInt(n) & 63n; v &= MASK64; return n === 0n ? v : ((v << n) | (v >> (64n - n))) & MASK64; }
+function readLE64(buf, off) { return buf.readBigUInt64LE(off); }
+
+// ---------- SM3 (GM/T 0004-2012) ----------
+function sm3Sum(msg) {
+  const h = [0x7380166f, 0x4914b2b9, 0x172442d7, 0xda8a0600, 0xa96f30bc, 0x163138aa, 0xe38dee4d, 0xb0fb0e4e].map(u32);
+  const bitLen = BigInt(msg.length) * 8n;
+  const padLen = (64 - ((msg.length + 9) % 64)) % 64;
+  const lenBuf = Buffer.alloc(8); lenBuf.writeBigUInt64BE(bitLen);
+  const padded = Buffer.concat([msg, Buffer.from([0x80]), Buffer.alloc(padLen), lenBuf]);
+  const P0 = (x) => u32(x ^ rol32(x, 9) ^ rol32(x, 17));
+  const P1 = (x) => u32(x ^ rol32(x, 15) ^ rol32(x, 23));
+  const FF = (j, x, y, z) => j < 16 ? u32(x ^ y ^ z) : u32((x & y) | (x & z) | (y & z));
+  const GG = (j, x, y, z) => j < 16 ? u32(x ^ y ^ z) : u32((x & y) | (~x & z));
+  const w = new Array(68).fill(0); const wp = new Array(64).fill(0);
+  for (let off = 0; off < padded.length; off += 64) {
+    for (let i = 0; i < 16; i++) w[i] = padded.readUInt32BE(off + i * 4);
+    for (let j = 16; j < 68; j++) w[j] = u32(P1(u32(w[j - 16] ^ w[j - 9] ^ rol32(w[j - 3], 15))) ^ rol32(w[j - 13], 7) ^ w[j - 6]);
+    for (let j = 0; j < 64; j++) wp[j] = u32(w[j] ^ w[j + 4]);
+    let a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+    for (let j = 0; j < 64; j++) {
+      const tj = j < 16 ? 0x79cc4519 : 0x7a879d8a;
+      const ss1 = rol32(u32(rol32(a, 12) + e + rol32(tj, j)), 7);
+      const ss2 = u32(ss1 ^ rol32(a, 12));
+      const tt1 = u32(FF(j, a, b, c) + d + ss2 + wp[j]);
+      const tt2 = u32(GG(j, e, f, g) + hh + ss1 + w[j]);
+      d = c; c = rol32(b, 9); b = a; a = tt1; hh = g; g = rol32(f, 19); f = e; e = P0(tt2);
+    }
+    h[0] = u32(h[0] ^ a); h[1] = u32(h[1] ^ b); h[2] = u32(h[2] ^ c); h[3] = u32(h[3] ^ d);
+    h[4] = u32(h[4] ^ e); h[5] = u32(h[5] ^ f); h[6] = u32(h[6] ^ g); h[7] = u32(h[7] ^ hh);
+  }
+  const out = Buffer.alloc(32);
+  h.forEach((v, i) => out.writeUInt32BE(v, i * 4));
+  return out;
+}
+
+// ---------- protobuf varint ----------
+function varint(v) {
+  v = BigInt(v);
+  const out = [];
+  while (v > 127n) { out.push(Number((v & 127n) | 128n)); v >>= 7n; }
+  out.push(Number(v));
+  return Buffer.from(out);
+}
+const protoKey = (tag, wire) => varint((BigInt(tag) << 3n) | BigInt(wire));
+const pbVarint = (tag, value) => Buffer.concat([protoKey(tag, 0), varint(BigInt(value))]);
+const pbBytes = (tag, body) => Buffer.concat([protoKey(tag, 2), varint(body.length), body]);
+const pbString = (tag, s) => pbBytes(tag, Buffer.from(s, 'utf8'));
+
+// ---------- X-Gorgon ----------
+function rc4Gorgon(data, key) {
+  const s = new Array(256); for (let i = 0; i < 256; i++) s[i] = i;
+  let j = 0;
+  for (let i = 0; i < 256; i++) { j = (j + s[i] + key[i % key.length]) & 255; s[i] = s[j]; }
+  const out = Buffer.alloc(data.length);
+  let i = 0; j = 0;
+  for (let n = 0; n < data.length; n++) {
+    i++;
+    const x = s[i & 255];
+    j += x;
+    const y = s[j & 255];
+    s[i & 255] = y;
+    out[n] = data[n] ^ s[(y + y) & 255];
+  }
+  return out;
+}
+const DEVICE_FLAGS = [0x04, 0x05];
+const MEDUSA_SDK_CODE = 0x040a0300;
+function xGorgon(query, body, hasBody, khronos, random) {
+  const queryMD5 = md5raw(Buffer.from(query, 'utf8'));
+  const bodyMD5 = hasBody ? md5raw(body) : Buffer.alloc(16);
+  const input = Buffer.concat([queryMD5.subarray(0, 4), bodyMD5.subarray(0, 4), Buffer.alloc(4), le32(MEDUSA_SDK_CODE), be32(khronos)]);
+  const key = Buffer.from([0x4a, DEVICE_FLAGS[0], 0x16, (random >>> 8) & 255, 0x47, 0x6c, DEVICE_FLAGS[1], random & 255]);
+  const out = rc4Gorgon(input, key);
+  for (let i = 0; i < out.length; i++) {
+    const value = out[i];
+    const swapped = ((value >>> 4) | (value << 4)) & 0xff;
+    const next = i + 1 < out.length ? out[i + 1] : out[0];
+    out[i] = (0xff ^ (reverseBits((next ^ swapped) & 0xff) ^ 20)) & 0xff;
+  }
+  return Buffer.concat([Buffer.from([0x84, 0x04, random & 255, (random >>> 8) & 255, DEVICE_FLAGS[0], DEVICE_FLAGS[1]]), out]).toString('hex');
+}
+
+// ---------- ARX (Ladon / Helios) ----------
+// Cả hai đều là mật mã ARX 34 vòng trên "<ts>-<license>-<aid>"; nửa vòng hai
+// dùng rol(a,3), tương đương ror(a,61).
+function arxEncryptBlock(a, b, keys) {
+  for (const rk of keys) {
+    b = (rk ^ ((a + ror64(b, 8)) & MASK64)) & MASK64;
+    a = (b ^ ror64(a, 61)) & MASK64;
+  }
+  return [a, b];
+}
+function pkcs7(data) {
+  const pad = 16 - (data.length % 16);
+  return Buffer.concat([data, Buffer.alloc(pad, pad)]);
+}
+const APP_ID = '8662';
+const LADON_LICENSE = '1611921764';
+const HELIOS_LICENSE = '646637794';
+function ladonKeys(hexAscii) {
+  const keys = new Array(34);
+  let k = readLE64(hexAscii, 0);
+  const pending = [readLE64(hexAscii, 8), readLE64(hexAscii, 16), readLE64(hexAscii, 24)];
+  for (let i = 0; i < 34; i++) {
+    keys[i] = k;
+    const x = ((ror64(pending[0], 8) + k) & MASK64) ^ BigInt(i);
+    pending[0] = pending[1]; pending[1] = pending[2]; pending[2] = x;
+    k = (x ^ rol64(k, 3)) & MASK64;
+  }
+  return keys;
+}
+function xLadon(ts, nonce, aid) {
+  const seed = le32(nonce);
+  const digest = md5raw(Buffer.concat([seed, Buffer.from(aid, 'utf8')]));
+  const keys = ladonKeys(Buffer.from(digest.toString('hex'), 'ascii'));
+  const plain = pkcs7(Buffer.from(ts + '-' + LADON_LICENSE + '-' + aid, 'utf8'));
+  const out = Buffer.from(plain);
+  for (let at = 0; at < out.length; at += 16) {
+    const [a, b] = arxEncryptBlock(readLE64(out, at), readLE64(out, at + 8), keys);
+    out.writeBigUInt64LE(a, at); out.writeBigUInt64LE(b, at + 8);
+  }
+  return Buffer.concat([seed, out]).toString('base64');
+}
+function heliosKeys(words) {
+  const table = [words[0]];
+  let b0 = words[0]; let b8 = words[1];
+  const queue = [words[2], words[3]];
+  for (let i = 0; i < 34; i++) {
+    let x8 = ((ror64(b8, 8) + b0) & MASK64) ^ BigInt(i);
+    queue.push(x8);
+    x8 = (x8 ^ ror64(b0, 61)) & MASK64;
+    table.push(x8);
+    b0 = x8;
+    b8 = queue.shift();
+  }
+  return table.slice(0, 34);
+}
+function xHelios(ts, random) {
+  const seed = md5raw(Buffer.concat([le32(random), Buffer.from(APP_ID, 'utf8')]));
+  const ascii = Buffer.from(seed.toString('hex'), 'ascii');
+  const words = [0, 8, 16, 24].map((o) => readLE64(ascii, o));
+  const keys = heliosKeys(words);
+  const text = pkcs7(Buffer.from(ts + '-' + HELIOS_LICENSE + '-' + APP_ID, 'utf8'));
+  const out = Buffer.from(text);
+  for (let at = 0; at < out.length; at += 16) {
+    const [a, b] = arxEncryptBlock(readLE64(out, at), readLE64(out, at + 8), keys);
+    out.writeBigUInt64LE(a, at); out.writeBigUInt64LE(b, at + 8);
+  }
+  return Buffer.concat([le32(random), out]).toString('base64');
+}
+
+// ---------- X-Argus (phong bì 551: protobuf -> Simon 64/128 -> đóng khung -> AES-CBC) ----------
+const ARGUS_SIGN_KEY = Buffer.from('fc78e0a9657a0c748ce51559903ccf03510e51d3cff232d71343e88a321c5304', 'hex');
+const ARGUS_AES_KEY = Buffer.from('d31e3718288a1027baab59f146a09a9c', 'hex');
+const ARGUS_AES_IV = Buffer.from('ea180a0336ed352fcd24e4d50018ae54', 'hex');
+const ARGUS_MASK = Buffer.from([0xf2, 0xf7, 0xfc, 0xff, 0xf2, 0xf7, 0xfc, 0xff]);
+const ARGUS_TAIL = Buffer.from([0xea, 0xfb, 0x2c, 0xfe, 0x85, 0x68, 0x51, 0x91, 0x54]);
+function simonKeySchedule() {
+  const k = new Array(72).fill(0n);
+  for (let i = 0; i < 4; i++) k[i] = readLE64(ARGUS_SIGN_KEY, i * 8);
+  const z = 0x3dc94c3a046d678bn;
+  for (let i = 4; i < 72; i++) {
+    let x = (ror64(k[i - 1], 3) ^ k[i - 3]) & MASK64;
+    x = (x ^ ror64(x, 1)) & MASK64;
+    k[i] = (((~k[i - 4]) & MASK64) ^ x ^ ((z >> BigInt((i - 4) % 62)) & 1n) ^ 3n) & MASK64;
+  }
+  return k;
+}
+function simonEncrypt(plain) {
+  const keys = simonKeySchedule();
+  const out = Buffer.from(plain);
+  for (let at = 0; at + 16 <= out.length; at += 16) {
+    let a = readLE64(out, at); let b = readLE64(out, at + 8);
+    for (const rk of keys) {
+      const nb = (a ^ (rol64(b, 1) & rol64(b, 8)) ^ rol64(b, 2) ^ rk) & MASK64;
+      a = b; b = nb;
+    }
+    out.writeBigUInt64LE(a, at); out.writeBigUInt64LE(b, at + 8);
+  }
+  return out;
+}
+function queryValue(query, name) {
+  for (const part of query.split('&')) {
+    const eq = part.indexOf('=');
+    if (eq > 0 && decodeURIComponent(part.slice(0, eq)) === name) return decodeURIComponent(part.slice(eq + 1));
+  }
+  return '';
+}
+function xArgus(query, body, ts, nonce) {
+  const bodyMD5 = body && body.length ? md5raw(body) : Buffer.alloc(16);
+  const bodyHash = sm3Sum(bodyMD5);
+  const queryHash = sm3Sum(query === '' ? Buffer.alloc(16) : Buffer.from(query, 'utf8'));
+  const aid = queryValue(query, 'aid') || '1967';
+  const counters = Buffer.concat([pbVarint(1, 1), pbVarint(2, 1), pbVarint(3, 1), pbVarint(7, 0xc792eccc)]);
+  const device = Buffer.concat([pbString(1, 'NX551J'), pbVarint(2, 8196), pbVarint(4, 0x80e0d800)]);
+  const bean = Buffer.concat([
+    pbVarint(1, 1077940818), pbVarint(2, 2), pbVarint(3, nonce),
+    pbString(4, aid), pbString(5, queryValue(query, 'device_id')), pbString(6, LADON_LICENSE),
+    pbString(7, queryValue(query, 'version_name')), pbString(8, 'v04.04.05-ov-android'),
+    pbVarint(9, 134744640), pbBytes(10, Buffer.alloc(8)), pbVarint(11, 0),
+    pbVarint(12, (ts * 2) % 4294967296),
+    pbBytes(13, bodyHash.subarray(0, 6)), pbBytes(14, queryHash.subarray(0, 6)),
+    pbBytes(15, counters), pbString(16, queryValue(query, 'iid')),
+    pbString(20, 'none'), pbVarint(21, 738), pbBytes(23, device), pbVarint(25, 2),
+  ]);
+  const ciphered = simonEncrypt(pkcs7(bean));
+  const frame = Buffer.concat([ARGUS_MASK, ciphered, ARGUS_TAIL]);
+  for (let i = ARGUS_MASK.length; i < frame.length; i++) frame[i] ^= ARGUS_MASK[i % ARGUS_MASK.length];
+  frame.reverse();
+  const padded = pkcs7(Buffer.concat([frame, Buffer.from([0x61, 0x6f])]));
+  const c = crypto.createCipheriv('aes-128-cbc', ARGUS_AES_KEY, ARGUS_AES_IV);
+  c.setAutoPadding(false);
+  const enc = Buffer.concat([c.update(padded), c.final()]);
+  return Buffer.concat([Buffer.from([0xf2, 0x81]), enc]).toString('base64');
+}
+
+// ---------- ký yêu cầu ----------
+function encodeQuery(pairs) { return pairs.map(([k, v]) => encodeURIComponent(k) + '=' + encodeURIComponent(v)).join('&'); }
+const randU32 = () => crypto.randomBytes(4).readUInt32LE(0);
+const randU16 = () => crypto.randomBytes(2).readUInt16LE(0);
+function signRequestBase(pairs, nowMillis, body) {
+  // x-medusa: biến thể field-13 chỉ có 2/16 biến thể đã rõ thuật toán — dời _rticket
+  // từng mili-giây (tối đa 256 lần) tới khi rơi vào biến thể tính được, như SDK thật.
+  let ticket = nowMillis;
+  let query = '';
+  let medusaInput = null;
+  for (let off = 0; off < 256; off++) {
+    ticket = nowMillis + off;
+    const kh = Math.floor(ticket / 1000);
+    query = encodeQuery([...pairs, ['ts', String(kh)], ['_rticket', String(ticket)]]);
+    medusaInput = newMedusaV5Input(query, body, kh);
+    if (medusaInput) break;
+  }
+  if (!medusaInput) throw new Error('medusa: không rơi vào biến thể tính được sau 256 lần dời vé');
+  const khronos = Math.floor(ticket / 1000);
+  const headers = {
+    'Accept': 'application/json; charset=utf-8,application/x-protobuf',
+    'x-xs-from-web': '0',
+    'x-ss-req-ticket': String(ticket),
+    'x-tt-request-tag': 't=0;n=0',
+    'sdk-version': '2',
+    'passport-sdk-version': '50561',
+    'x-vc-bdturing-sdk-version': '3.7.2.cn',
+    'x-khronos': String(khronos),
+    'x-ladon': be32(khronos).toString('base64'),
+    'x-argus': le32(khronos).toString('base64'),
+    'x-gorgon': xGorgon(query, body, body != null, khronos, randU16()),
+    'x-helios': xHelios(khronos, randU32()),
+    'x-tt-dt': '',
+  };
+  const deviceID = queryValue(query, 'device_id');
+  const env = { ...processMedusaEnv(), Device: medusaDeviceOf(query, deviceID) };
+  const rnd = { Message: randU32() & 0x7fffffff, Key: randU32() & 0x7fffffff, Packed: randU32() & 0x7fffffff };
+  headers['x-medusa'] = assembleMedusaV5(medusaInput, deviceID, env, rnd);
+  if (body != null) {
+    headers['Content-Type'] = 'application/json; charset=UTF-8';
+    headers['x-ss-stub'] = md5raw(body).toString('hex').toUpperCase();
+  }
+  return { query, headers, ticket };
+}
+function signPlaybackPOST(pairs, nowMillis, body) {
+  const { query, headers, ticket } = signRequestBase(pairs, nowMillis, body);
+  headers['x-argus'] = xArgus(query, body, Math.floor(ticket / 1000), randU32());
+  headers['x-ladon'] = xLadon(Math.floor(ticket / 1000), randU32(), queryValue(query, 'aid') || '1967');
+  delete headers['x-medusa'];
+  return { query, headers, ticket };
+}
+
+// ---------- spade_a -> khoá CENC ----------
+function popcount32(v) { let n = 0; v = u32(v); while (v) { v &= v - 1; n++; } return n; }
+function hexDigitVal(c) {
+  if (c >= 0x30 && c <= 0x39) return c - 0x30;
+  if (c >= 0x61 && c <= 0x66) return c - 0x61 + 10;
+  if (c >= 0x41 && c <= 0x46) return c - 0x41 + 10;
+  return -1;
+}
+function deriveKey(spadeA) {
+  const raw = Buffer.from(String(spadeA).trim(), 'base64');
+  if (raw.length < 4) throw new Error('spade_a quá ngắn');
+  const marker = raw[0] ^ raw[1] ^ raw[2];
+  const prefixLen = marker - 0x30;
+  if (prefixLen < 1 || prefixLen > raw.length) throw new Error('spade_a sai định dạng (prefix)');
+  const outLen = raw.length - marker + 0x2f;
+  if (outLen < 2 || 1 + outLen > raw.length) throw new Error('spade_a sai định dạng (độ dài)');
+  const buf = Buffer.from(raw.subarray(1, 1 + outLen));
+  const tail = raw.length - prefixLen;
+  if (tail - 2 < 0) throw new Error('spade_a sai định dạng (đuôi)');
+  const b16 = raw[tail - 2]; const b14 = raw[tail - 1];
+  const tag = Buffer.alloc(prefixLen);
+  for (let i = 0; i < prefixLen; i++) tag[i] = b14 ^ b16 ^ raw[i + tail];
+  const tagText = tag.toString('latin1');
+  const v2 = tagText.startsWith('app_v2') || tagText.startsWith('web_v2');
+  if (v2) {
+    const last = buf.length - 1;
+    for (let i = 0; i + 1 < buf.length; i += 2) {
+      const t = buf[i]; buf[i] = buf[i + 1]; buf[i + 1] = t;
+      if (i === last - 2) break;
+    }
+  }
+  let prev = 0x55; let cur = 0xfa;
+  for (let i = 0; i < buf.length; i++) {
+    const b = buf[i];
+    const term = (-(0x15 + popcount32(i))) & 0xff;
+    if (i % 2 === 0) { buf[i] = v2 ? ((cur ^ b) - prev + term) & 0xff : (term + (cur ^ b)) & 0xff; cur = b; }
+    else { buf[i] = v2 ? ((prev ^ b) - prev + term) & 0xff : (term + (prev ^ b)) & 0xff; prev = b; }
+  }
+  const versionLen = hexDigitVal(buf[0]);
+  if (versionLen < 1 || versionLen >= outLen) throw new Error('spade_a sai định dạng (version)');
+  const keyLen = outLen - versionLen;
+  const hexKey = buf.subarray(1, keyLen).toString('latin1');
+  if (!hexKey || hexKey.length % 2 !== 0 || ![...hexKey].every((ch) => hexDigitVal(ch.charCodeAt(0)) >= 0)) throw new Error('spade_a sai định dạng (khoá)');
+  return hexKey.toLowerCase();
+}
+
+// ---------- hằng số app / thiết bị khách ----------
+const API_ORIGIN = 'https://api5-normal-sinfonlinea.fqnovel.com';
+const REGISTER_ORIGIN = 'https://log5-applog-lq.fqnovel.com';
+const PATH_REGISTER = '/service/2/device_register/';
+const PATH_SERIES = '/novel/player/video_detail/v1/';
+const PATH_PLAYBACK = '/novel/player/video_model/v1/';
+const VERSION_NAME = '7.3.9.32';
+const VERSION_CODE = '73932';
+const DEVICE = { brand: 'Xiaomi', model: '23127PN0CC', osVersion: '14', osApi: 34, build: 'UKQ1.230804.001', resolution: '1200*2670', dpi: 460, channel: 'xiaomi_8662_64' };
+function userAgent() {
+  return 'com.phoenix.read/' + VERSION_CODE + ' (Linux; U; Android ' + DEVICE.osVersion + '; zh_CN; ' + DEVICE.model + '; Build/' + DEVICE.build + '; Cronet/TTNetVersion:8d40f833 2026-03-03 QuicVersion:21ac1950 2025-11-18)';
+}
+function uuidFrom(bytes) {
+  const id = Buffer.from(bytes);
+  id[6] = (id[6] & 0x0f) | 0x40;
+  id[8] = (id[8] & 0x3f) | 0x80;
+  const hex = id.toString('hex');
+  return hex.slice(0, 8) + '-' + hex.slice(8, 12) + '-' + hex.slice(12, 16) + '-' + hex.slice(16, 20) + '-' + hex.slice(20);
+}
+function newProfile() {
+  const raw = crypto.randomBytes(72);
+  return {
+    cdid: uuidFrom(raw.subarray(0, 16)),
+    openudid: raw.subarray(16, 24).toString('hex'),
+    clientudid: uuidFrom(raw.subarray(24, 40)),
+    oaid: uuidFrom(raw.subarray(40, 56)),
+    reqId: uuidFrom(raw.subarray(56, 72)),
+    deviceId: '', installId: '', ttreq: '', storeRegion: '', storeRegionSrc: '',
+  };
+}
+function deviceQueryPairs(p) {
+  return [
+    ['iid', p.installId], ['device_id', p.deviceId], ['ac', 'wifi'], ['channel', DEVICE.channel],
+    ['aid', APP_ID], ['app_name', 'novelread'], ['cdid', p.cdid],
+    ['version_code', VERSION_CODE], ['version_name', VERSION_NAME],
+    ['device_platform', 'android'], ['os', 'android'], ['ssmix', 'a'],
+    ['device_type', DEVICE.model], ['device_brand', DEVICE.brand], ['language', 'zh'],
+    ['os_api', String(DEVICE.osApi)], ['os_version', DEVICE.osVersion],
+    ['manifest_version_code', VERSION_CODE], ['resolution', DEVICE.resolution],
+    ['dpi', String(DEVICE.dpi)], ['update_version_code', VERSION_CODE],
+    ['host_abi', 'arm64-v8a'], ['dragon_device_type', 'phone'], ['pv_player', VERSION_CODE],
+    ['compliance_status', '0'], ['need_personal_recommend', '1'], ['player_so_load', '1'],
+    ['is_android_pad_screen', '0'], ['openudid', p.openudid],
+  ];
+}
+function anonymousHeaders(p, ticket, headers) {
+  headers['User-Agent'] = userAgent();
+  headers['x-ss-dp'] = APP_ID;
+  headers['lc'] = '101';
+  headers['x-reading-request'] = ticket + '-' + Math.abs(crypto.randomBytes(4).readInt32BE(0) & 0x7fffffff);
+  if (p.ttreq) {
+    headers['Cookie'] = 'passport_csrf_token=; passport_csrf_token_default=; store-region=' + p.storeRegion + '; store-region-src=' + p.storeRegionSrc + '; install_id=' + p.installId + '; ttreq=' + p.ttreq;
+  }
+  return headers;
+}
+
+// ---------- tt-encrypt (phong bì đăng ký thiết bị) ----------
+const TT_CONSTANT = Buffer.from('4dd4c2e6b83162090e52b3c7a6733ba41cb2462b829ab58a196b39db57177524f49baf7f08e8d68d26a72e37c1a95a2f1f05a51892aef2949732b62a38aadd58', 'hex');
+const TT_PREFIX = Buffer.from('3176c9b6d71579d7e82179c9e7cbde787b54d541bad3b15f2e8fed92293fa25a', 'hex');
+function ttEncrypt(input) {
+  const prefixHash = crypto.createHash('sha512').update(TT_PREFIX).digest();
+  const keyIV = crypto.createHash('sha512').update(Buffer.concat([prefixHash, TT_CONSTANT])).digest();
+  const digest = crypto.createHash('sha512').update(input).digest();
+  let plain = Buffer.concat([digest, input]);
+  const padding = 16 - (plain.length % 16);
+  plain = Buffer.concat([plain, Buffer.alloc(padding, padding)]);
+  const c = crypto.createCipheriv('aes-128-cbc', keyIV.subarray(0, 16), keyIV.subarray(16, 32));
+  c.setAutoPadding(false);
+  return Buffer.concat([Buffer.from([0x74, 0x63, 0x05, 0x10, 0x00, 0x00]), TT_PREFIX, Buffer.concat([c.update(plain), c.final()])]);
+}
+const HEADER_ORDER = ['display_name', 'update_version_code', 'manifest_version_code', 'app_version_minor', 'aid', 'channel', 'package', 'app_version', 'version_code', 'os', 'os_version', 'os_api', 'device_model', 'device_brand', 'device_manufacturer', 'cpu_abi', 'language', 'timezone', 'access', 'region', 'tz_name', 'tz_offset', 'cdid', 'openudid', 'clientudid', 'ipv6_list', 'sim_serial_number', 'oaid', 'oaid_may_support', 'req_id', 'device_platform', 'guest_mode', 'is_system_app', 'sdk_flavor', 'device_id', 'install_id'];
+function orderedStringify(obj, order) {
+  const keys = []; const seen = new Set();
+  for (const k of order) if (k in obj) { keys.push(k); seen.add(k); }
+  for (const k of Object.keys(obj).sort()) if (!seen.has(k)) keys.push(k);
+  return '{' + keys.map((k) => JSON.stringify(k) + ':' + JSON.stringify(obj[k])).join(',') + '}';
+}
+function buildRegisterBody(p, nowMs) {
+  const oaidObj = { req_id: p.oaid, hw_id_version_code: '0', take_ms: '6', is_track_limited: 'false', query_times: '1', id: p.oaid, time: String(nowMs - 200) };
+  const header = {
+    display_name: '红果免费短剧', update_version_code: 73932, manifest_version_code: 73932,
+    app_version_minor: VERSION_NAME, aid: 8662, channel: DEVICE.channel, package: 'com.phoenix.read',
+    app_version: VERSION_NAME, version_code: 73932, os: 'Android', os_version: DEVICE.osVersion,
+    os_api: DEVICE.osApi, device_model: DEVICE.model, device_brand: DEVICE.brand,
+    device_manufacturer: DEVICE.brand, cpu_abi: 'arm64-v8a', language: 'zh', timezone: 8,
+    access: 'wifi', region: 'CN', tz_name: 'Asia/Shanghai', tz_offset: 28800,
+    cdid: p.cdid, openudid: p.openudid, clientudid: p.clientudid,
+    ipv6_list: [], sim_serial_number: [], oaid: oaidObj, oaid_may_support: true,
+    req_id: p.reqId, device_platform: 'android', guest_mode: 0, is_system_app: 0,
+    sdk_flavor: 'china', device_id: '0', install_id: '0',
+  };
+  const headerJson = orderedStringify(header, HEADER_ORDER).replace('"oaid":' + JSON.stringify(oaidObj), '"oaid":' + orderedStringify(oaidObj, []));
+  const plain = '{"magic_tag":"ss_app_log","header":' + headerJson + ',"_gen_time":' + nowMs + '}';
+  return ttEncrypt(zlib.gzipSync(Buffer.from(plain, 'utf8')));
+}
+
+// ---------- HTTP ----------
+let logFn = () => {};
+let profilePath = null;
+let profile = null;
+function init(opts) {
+  profilePath = opts.profilePath;
+  if (opts.logger) logFn = opts.logger;
+  try {
+    const saved = JSON.parse(fs.readFileSync(profilePath, 'utf8'));
+    if (saved && saved.deviceId && saved.installId) profile = saved;
+  } catch (_) { profile = null; }
+}
+function saveProfile() {
+  if (!profilePath || !profile) return;
+  try { fs.writeFileSync(profilePath, JSON.stringify(profile)); } catch (_) {}
+}
+async function httpRaw(method, url, headers, body, timeoutMs) {
+  const resp = await fetch(url, { method, headers, body, redirect: 'follow', signal: AbortSignal.timeout(timeoutMs || 30000) });
+  const buf = Buffer.from(await resp.arrayBuffer());
+  const cookies = {};
+  const setCookies = resp.headers.getSetCookie ? resp.headers.getSetCookie() : [];
+  for (const sc of setCookies) {
+    const pair = sc.split(';')[0];
+    const eq = pair.indexOf('=');
+    if (eq > 0) cookies[pair.slice(0, eq).trim()] = pair.slice(eq + 1).trim();
+  }
+  return { status: resp.status, body: buf, cookies };
+}
+function isEmptyBodyErr(e) { return /empty body/.test(e.message || ''); }
+function checkBusiness(raw, label) {
+  const text = raw.toString('utf8');
+  if (!text.trim()) { const err = new Error(label + ': empty body'); err.emptyBody = true; throw err; }
+  let env;
+  try { env = JSON.parse(text); } catch (_) { throw new Error(label + ': phản hồi không phải JSON'); }
+  const code = env.code != null ? String(env.code) : '';
+  if (code && code !== '0') throw new Error(label + ': mã lỗi ' + code + ' ' + (env.message || ''));
+  return env;
+}
+async function registerDevice(p) {
+  const body = buildRegisterBody(p, Date.now());
+  const url = REGISTER_ORIGIN + PATH_REGISTER + '?req_id=' + encodeURIComponent(p.reqId) + '&tt_data=a';
+  const headers = {
+    'User-Agent': userAgent(),
+    'Content-Type': 'application/octet-stream;tt-data=a',
+    'log-encode-type': 'gzip',
+    'sdk-version': '2',
+    'passport-sdk-version': '5051452',
+    'x-vc-bdturing-sdk-version': '4.0.3.cn',
+    'x-ss-dp': APP_ID,
+    'X-SS-STUB': md5raw(body).toString('hex').toUpperCase(),
+  };
+  const r = await httpRaw('POST', url, headers, body, 60000);
+  if (r.status < 200 || r.status >= 300) throw new Error('Đăng ký thiết bị khách: HTTP ' + r.status);
+  const env = JSON.parse(r.body.toString('utf8'));
+  const did = String(env.device_id_str != null ? env.device_id_str : (env.device_id != null ? env.device_id : ''));
+  const iid = String(env.install_id_str != null ? env.install_id_str : (env.install_id != null ? env.install_id : ''));
+  if (!did || did === '0' || !iid || iid === '0') throw new Error('Đăng ký thiết bị khách không trả về mã thiết bị');
+  p.deviceId = did; p.installId = iid;
+  if (r.cookies.ttreq) p.ttreq = r.cookies.ttreq;
+  if (r.cookies['store-region']) p.storeRegion = r.cookies['store-region'];
+  if (r.cookies['store-region-src']) p.storeRegionSrc = r.cookies['store-region-src'];
+  return p;
+}
+async function ensureDevice() {
+  if (profile && profile.deviceId) return profile;
+  profile = newProfile();
+  await registerDevice(profile);
+  saveProfile();
+  logFn({ kind: 'hg-api-device', device: profile.deviceId });
+  return profile;
+}
+// Máy chủ Hongguo giới hạn mỗi thiết bị khách ẩn danh chỉ lấy được rất ít mô hình
+// phát (từ cuối 10/2026) — gặp phản hồi rỗng thì đăng ký thiết bị khách MỚI rồi thử
+// lại, tối đa 2 lần đổi thiết bị cho mỗi lần lấy dữ liệu.
+async function withRotation(fn) {
+  let lastErr = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const p = attempt === 0 ? await ensureDevice() : await (async () => { profile = newProfile(); await registerDevice(profile); saveProfile(); logFn({ kind: 'hg-api-device-rotated', device: profile.deviceId }); return profile; })();
+    try { return await fn(p); } catch (e) {
+      lastErr = e;
+      if (!e.emptyBody) throw e;
+      logFn({ kind: 'hg-api-empty', attempt });
+    }
+  }
+  throw lastErr || new Error('Máy chủ Hongguo không trả dữ liệu cho thiết bị khách');
+}
+
+// ---------- gọi API chi tiết bộ + mô hình phát ----------
+async function fetchSeriesDetailApi(p, seriesId) {
+  const body = Buffer.from(JSON.stringify({
+    biz_param: { caller_scene: 'single_col', detail_page_version: 0, from_video_id: '', need_all_video_definition: false, need_mp4_align: false, source: 4, video_id_type: 1 },
+    series_id: String(seriesId),
+  }), 'utf8');
+  const ticket = Date.now();
+  const { query, headers, ticket: realTicket } = signRequestBase(deviceQueryPairs(p), ticket, body);
+  const r = await httpRaw('POST', API_ORIGIN + PATH_SERIES + '?' + query, anonymousHeaders(p, realTicket, headers), body, 30000);
+  if (r.status < 200 || r.status >= 300) throw new Error('video_detail: HTTP ' + r.status);
+  const env = checkBusiness(r.body, 'video_detail');
+  const vd = env.data && env.data.video_data;
+  if (!vd) throw new Error('video_detail: thiếu video_data');
+  const list = vd.video_list || [];
+  let min = Infinity;
+  for (const e of list) if (typeof e.vid_index === 'number' && e.vid_index < min) min = e.vid_index;
+  const shift = min === 0 ? 1 : 0;
+  const episodes = list.map((e) => ({ n: (e.vid_index || 0) + shift, id: String(e.vid), duration: e.duration || 0 }))
+    .filter((e) => e.id && e.n >= 1).sort((a, b) => a.n - b.n);
+  logFn({ kind: 'hg-api-detail', series: String(seriesId), eps: episodes.length });
+  return { title: vd.series_title || '', episodes };
+}
+function decodePlaybackBase64(value) {
+  const v = String(value).trim().replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
+  return Buffer.from(v.replaceAll('-', '+').replaceAll('_', '/'), 'base64');
+}
+function playbackURL(value, seed) {
+  value = String(value || '').trim();
+  if (value.startsWith('https://') || value.startsWith('http://')) return value;
+  let raw;
+  try { raw = decodePlaybackBase64(value); } catch (_) { return ''; }
+  if (!raw.length) return '';
+  let buf = raw;
+  if (raw[0] === 0xa8) {
+    if (raw.length < 20 || raw[2] !== 1 || raw[3] !== 0 || (raw.length - 4) % 16 !== 0) return '';
+    const seedBytes = decodePlaybackBase64(seed || '');
+    if (!seedBytes.length) return '';
+    const constants = Buffer.from('4dd4c2e6b83162090e52b3c7a6733ba41cb2462b829ab58a196b39db57177524f49baf7f08e8d68d26a72e37c1a95a2f1f05a51892aef2949732b62a38aadd58', 'hex');
+    const first = crypto.createHash('sha512').update(seedBytes).digest();
+    const key = crypto.createHash('sha512').update(Buffer.concat([first, constants])).digest();
+    const d = crypto.createDecipheriv('aes-128-cbc', key.subarray(0, 16), key.subarray(16, 32));
+    d.setAutoPadding(false);
+    let plain = Buffer.concat([d.update(raw.subarray(4)), d.final()]);
+    const padding = plain[plain.length - 1];
+    if (padding > 0 && padding <= 16) plain = plain.subarray(0, plain.length - padding);
+    buf = plain;
+  }
+  const decoded = buf.toString('utf8').replace(/\0+$/, '').trim();
+  return decoded.startsWith('http') ? decoded : '';
+}
+async function fetchPlaybackApi(p, episodeId) {
+  const body = Buffer.from(JSON.stringify({
+    biz_param: { need_all_video_definition: true, video_id_type: 0, video_platform: 3 },
+    video_id: String(episodeId),
+  }), 'utf8');
+  const ticket = Date.now();
+  const { query, headers, ticket: realTicket } = signPlaybackPOST(deviceQueryPairs(p), ticket, body);
+  const r = await httpRaw('POST', API_ORIGIN + PATH_PLAYBACK + '?' + query, anonymousHeaders(p, realTicket, headers), body, 30000);
+  if (r.status < 200 || r.status >= 300) throw new Error('video_model: HTTP ' + r.status);
+  const env = checkBusiness(r.body, 'video_model');
+  const data = env.data || {};
+  let modelRaw = data.video_model;
+  if (!modelRaw && data[episodeId]) modelRaw = data[episodeId].video_model;
+  if (!modelRaw && data['1004'] && data['1004'][episodeId]) modelRaw = data['1004'][episodeId].video_model;
+  if (!modelRaw) throw new Error('video_model: không thấy mô hình phát trong phản hồi');
+  const model = typeof modelRaw === 'string' ? JSON.parse(modelRaw) : modelRaw;
+  const seed = model.key_seed || '';
+  let items = [];
+  const vl = model.video_list;
+  if (Array.isArray(vl)) items = vl;
+  else if (vl && typeof vl === 'object') items = Object.keys(vl).sort().map((k) => ({ definition: k, ...vl[k] }));
+  let audioUrl = '';
+  if (!items.length && model.dynamic_video) {
+    items = model.dynamic_video.dynamic_video_list || [];
+    const audios = model.dynamic_video.dynamic_audio_list || [];
+    if (audios.length) audioUrl = playbackURL(audios[0].main_url, seed);
+  }
+  const streams = [];
+  let keyMaterial = '';
+  for (const it of items) {
+    const meta = it.video_meta || {};
+    let url = '';
+    for (const cand of [it.main_url, it.backup_url, it.backup_url_1, it.backup_url_2]) {
+      if (!cand) continue;
+      const dec = playbackURL(cand, seed);
+      if (dec) { url = dec; break; }
+    }
+    let encInfo = it.encrypt_info;
+    if (typeof encInfo === 'string') { try { encInfo = JSON.parse(encInfo); } catch (_) { encInfo = null; } }
+    let spade = '';
+    if (encInfo && encInfo.spade_a) spade = encInfo.spade_a;
+    if (!spade && it.spade_a) spade = it.spade_a;
+    if (!keyMaterial && spade) keyMaterial = spade;
+    streams.push({
+      url,
+      definition: meta.definition || it.definition || '',
+      codec: meta.codec_type || it.codec_type || '',
+      width: meta.vwidth || it.vwidth || 0,
+      height: meta.vheight || it.vheight || 0,
+      size: meta.size || it.size || 0,
+      protected: !!(spade || (encInfo && (encInfo.encrypt || encInfo.kid)) || it.kid || it.gear_des_key),
+    });
+  }
+  const usable = streams.filter((s) => s.url);
+  if (!usable.length) throw new Error('video_model: không có luồng nào dùng được');
+  return { duration: model.video_duration || 0, keyMaterial, streams: usable, audioUrl };
+}
+
+// ---------- điểm vào cho app ----------
+const detailCache = new Map();
+async function getSeriesEpisodes(seriesId) {
+  if (detailCache.has(seriesId)) return detailCache.get(seriesId);
+  const d = await withRotation((p) => fetchSeriesDetailApi(p, seriesId));
+  detailCache.set(seriesId, d);
+  return d;
+}
+function pickStream(streams) {
+  const ok = streams.filter((s) => !/bytevc2/i.test(s.codec || ''));
+  const pool = ok.length ? ok : streams;
+  const avc = pool.filter((s) => /avc1|h264/i.test(s.codec || ''));
+  const pref = avc.length ? avc : pool;
+  return pref.slice().sort((a, b) => (b.height - a.height) || (b.size - a.size))[0];
+}
+// Lấy luồng tải của 1 tập: { url, audioUrl, decKey, duration, definition, codec, protected }.
+// decKey có giá trị khi luồng bị mã hoá CENC — main dùng nó để giải mã ngay trong lúc tải.
+async function getEpisodeStream(seriesId, epN) {
+  const detail = await getSeriesEpisodes(seriesId);
+  const ep = detail.episodes.find((e) => e.n === epN);
+  if (!ep) throw new Error('Không thấy tập ' + epN + ' trong dữ liệu app của bộ này');
+  // Kênh phát chính là V5 (multi_video_model, ký medusa); kênh cũ (video_model)
+  // chỉ còn là dự phòng khi V5 rỗng/sập — đúng thứ tự của app Hongguo hiện nay.
+  let pb = null; let route = 'v5'; let v5Err = null;
+  try { pb = await withRotation((p) => fetchPlaybackV5Api(p, ep.id)); }
+  catch (e) { v5Err = e; logFn({ kind: 'hg-api-v5-fail', msg: e.message }); }
+  if (!pb) {
+    route = 'legacy';
+    try { pb = await withRotation((p) => fetchPlaybackApi(p, ep.id)); }
+    catch (e) { throw new Error('Cả hai kênh phát đều không trả dữ liệu (V5: ' + (v5Err ? v5Err.message : '?') + '; cũ: ' + e.message + ')'); }
+  }
+  logFn({ kind: 'hg-api-playback', route, series: String(seriesId), ep: epN });
+  const st = pickStream(pb.streams);
+  let decKey = '';
+  if (pb.keyMaterial) {
+    try { decKey = deriveKey(pb.keyMaterial); } catch (e) { logFn({ kind: 'hg-api-key-fail', msg: e.message }); }
+  }
+  if (st.protected && !decKey) throw new Error('Tập này bị mã hoá mà app không suy được khoá giải mã');
+  logFn({ kind: 'hg-api-stream', series: String(seriesId), ep: epN, def: st.definition, codec: st.codec, prot: !!st.protected, key: decKey ? 'yes' : 'no' });
+  return { url: st.url, audioUrl: pb.audioUrl || '', decKey, duration: pb.duration || ep.duration || 0, definition: st.definition, codec: st.codec, protected: !!st.protected };
+}
+
+module.exports = { init, getSeriesEpisodes, getEpisodeStream, deriveKey, newMedusaV5Input, assembleMedusaV5 };
+
+// ================= X-MEDUSA V5 (port từ đặc tả công khai) =================
+const PLAYBACK_V5_SBOX = Buffer.from('UykP6eUfMW+Q90p+A002d4SrSSN80BNc3GMsMi/Tvg4mJKQX7NkVGn/2T2BzCof5RF7GraL4ZdIraWxBiPJMDfN7dVELk59rwv5og+aLyMciGBugvbCMmHG1DJoWtG7qju0gukuKFOD88UaNu+8FqT5anX3PBomGNcH9mfXeKHqAxZTaqrGbYnn711Bwy1LrJVXEVuOeeDmFOHTi8AE6wLZHQtjKEOS3nJVd6LhDzk7UZKanLtUICRyS57Pu3R4d0Sr6wyFhj6PWX5FnyYL0PWalPGoZl1hbNG2/lnL/N828BzstrhFFMwTfAIFUdrKhP8zbMLlXqKyv4SdAAkhZEjiSJWPjZAbTeiQQC3kCoCgETiGEU8KjmRmcnRPcQMVbpn5QInOFDr3BouIYi48tnjy5CbjEaiqfSm3ZMAfq+mW3s6iBqpCMx08K12u7tYYXw3ASygWkaf1E5i7s8eQnLOhgwK5erfmbINjwI0F0AG8/EQ12V9AWRdTv+PcUccv+HLL1Jkhye/PJ3lUVPgMbTWF1fbY9v3eC7q/pAYqIkTYvsUdZrDK6sDs0mutaN3xRVr5MjfvhOmhL2jnPg2aXyJRUX+DySRrOqfxiUvT/Hg/nK9Lfbmen9jXlvMbRpd2VHYmWCIehjrQMeFzbH4DtQimTM6uYzdZ/MWzVQ0ZYXczXWftyJ4mwiAfMD9opP35eGBm7A1NRcCCzHT0AN0lSvqLEIehiBAqeyJKgWyZreg0Mwxb0g7ga85cVZX/+Mq2N4MEwd2RgNSNu5TY+X5AOmnz4UKgc2ZYLbfczFyJvmeqm//Fc7DSsuYJGY5uRirKFFGanzfxK0bUsKulaWNNzTkfd1bdWAZP2RO+cQIt97jm01qq/Tedh4yUtTHujhDGHdF1V5qXbBdQrRcrtQ8DF0LZL+p2UpKnY8vDhoQjc/SiP0rwfx71nVBITgWnLCSSYdbo7aM+xEYCvrhBPyXiVccbfzgJBOIZ5auIePEiMwhufQjoGbC6r+Y4v3utXduT10JpRW6WMu6s+N7Cf1PbZJE34BRLoTNeVa+MBz2TxQp1YV3zCQfOixlUUT4Gq+VpOEI2olLOJcFYa6QAmGfu6yR+pIu0gK/xiywjg3ip/NjFDX4tHyKPFY7TbQHHOdMRtpvppap4oLR6CXWY7k7/VbEjc4YhLsQ/M6gY5KfdGRD/YMKQjLlPaIaHy0b3+vDoCwQobitMdBP1hZZDScqxzfpjrM69gUocWvueOwO6GmQMRdyd9nP8yVCxnyvX0RZFoEzWuDhePNAmngD24OJLd5bm38MdQ4krvB3ut1nigm4ULhOwVl+SWPLXmdd8cDW+2GEluzXbDXHmDJVkML7J6Xg==', 'base64');
+const PB_MAGIC = Buffer.from('2d4b4fca49750d433fb5ae2c226dcc56', 'hex');
+const PB_SIGNKEY = Buffer.from('b23c2a470a20d105dc3f8c4438f8272ed46d6c89ffdcdedd5108698d26e9489d', 'hex');
+const PB_LICENSE = '646637794';
+const md5Buf = (b) => crypto.createHash('md5').update(b).digest();
+function xorBytes(a, b) { const out = Buffer.alloc(a.length); for (let i = 0; i < a.length; i++) out[i] = a[i] ^ b[i % b.length]; return out; }
+const ror32b = (x, n) => { n &= 31; return n === 0 ? u32(x) : u32((x >>> n) | (x << (32 - n))); };
+
+// --- AES biến thể (aesV3) ---
+function expandAESWith(key, init, box) {
+  const initial = Buffer.alloc(16);
+  for (let i = 0; i < 4; i++) initial.writeUInt32LE(init, i * 4);
+  const expanded = Buffer.alloc(48);
+  xorBytes(initial, key).copy(expanded, 0);
+  let rounds = 8;
+  for (let i = 4; i < 12; i++) {
+    const at = 4 * (i - 1);
+    let a = expanded[at], b = expanded[at + 1], c = expanded[at + 2], d = expanded[at + 3];
+    if ((i & 3) === 0) {
+      const t = (((init >>> (rounds & 24)) ^ box[b]) & 255);
+      b = box[c]; c = box[d]; d = box[a]; a = t;
+    }
+    rounds += 2;
+    expanded[at + 4] = a ^ expanded[at - 12];
+    expanded[at + 5] = b ^ expanded[at - 11];
+    expanded[at + 6] = c ^ expanded[at - 10];
+    expanded[at + 7] = d ^ expanded[at - 9];
+  }
+  return expanded; // 12 hàng khoá x 4 byte
+}
+function aesV3Block(box, con2, order, keys, value) {
+  const state = [0, 1, 2, 3].map((i) => [value[i * 4], value[i * 4 + 1], value[i * 4 + 2], value[i * 4 + 3]]);
+  const addCon = (off) => { for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) state[i][j] ^= keys[off + i * 4 + con2[j]]; };
+  addCon(0);
+  for (let r = 1; r < 3; r++) {
+    for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) state[i][j] = box[state[i][j]];
+    const oldRows = state.map((row) => row.slice());
+    for (let i = 0; i < 4; i++) state[i] = oldRows[con2[i]];
+    const flat = []; for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) flat.push(state[i][j]);
+    for (let i = 0; i < 16; i++) state[i >> 2][i & 3] = flat[order[i]];
+    if (r === 1) {
+      const old = state.map((row) => row.slice());
+      for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) state[i][j] = old[i][con2[j]];
+      const xt = (x) => { let v = (x << 1) & 255; if (x & 128) v ^= 0x1b; return v; };
+      for (let i = 0; i < 4; i++) {
+        const t = state[0][i] ^ state[1][i] ^ state[2][i] ^ state[3][i];
+        const u = state[0][i];
+        state[0][i] ^= t ^ xt(state[0][i] ^ state[1][i]);
+        state[1][i] ^= t ^ xt(state[1][i] ^ state[2][i]);
+        state[2][i] ^= t ^ xt(state[2][i] ^ state[3][i]);
+        state[3][i] ^= t ^ xt(state[3][i] ^ u);
+      }
+    }
+    addCon(r * 16);
+  }
+  const out = Buffer.alloc(16);
+  for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) out[i * 4 + j] = state[i][j] ^ keys[16 + i * 4 + j];
+  return out;
+}
+function encryptPlaybackV5(data, key, iv, ts) {
+  const word = ts & 3;
+  const box = PLAYBACK_V5_SBOX.subarray(word * 256, (word + 1) * 256);
+  const initial = [0xbbb5de72, 0xd4638d5b, 0x92a5f73b, 0x89f8a1c9][word];
+  const con2 = [[2, 0, 3, 1], [1, 3, 2, 0], [3, 2, 1, 0], [2, 3, 1, 0]][word];
+  const order = [
+    [0, 9, 14, 15, 4, 13, 2, 7, 8, 1, 6, 3, 12, 5, 10, 11],
+    [0, 9, 14, 11, 4, 13, 2, 3, 8, 1, 6, 15, 12, 5, 10, 7],
+    [0, 9, 14, 3, 4, 13, 2, 15, 8, 1, 6, 11, 12, 5, 10, 7],
+    [0, 9, 14, 15, 4, 13, 2, 3, 8, 1, 6, 11, 12, 5, 10, 7],
+  ][word];
+  const keys = expandAESWith(key, initial, box);
+  const wire = [6, 5, 3, 4, 2, 7, 1, 0];
+  const compact = [1, 7, 3, 6, 2, 0, 4, 5];
+  const plain = Buffer.alloc(32);
+  for (let i = 0; i < 31; i++) for (let j = 0; j < 8; j++) {
+    const at = i * 8 + j;
+    if (at < data.length) plain[i] |= ((data[at] >> wire[j]) & 1) << compact[j];
+  }
+  plain[31] = 1;
+  const first = aesV3Block(box, con2, order, keys, xorBytes(plain.subarray(0, 16), iv));
+  const bits = Buffer.concat([first, aesV3Block(box, con2, order, keys, xorBytes(plain.subarray(16, 32), first))]);
+  const out = Buffer.from(data);
+  for (let i = 0; i < 31; i++) for (let j = 0; j < 8; j++) {
+    const at = i * 8 + j;
+    if (at < out.length) out[at] = (out[at] & ~(1 << wire[j])) | (((bits[i] >> compact[j]) & 1) << wire[j]);
+  }
+  return Buffer.concat([Buffer.from([bits[31]]), out]);
+}
+
+// --- xmxor + keyHash ---
+function xmxor(data, key) {
+  const n = data.length;
+  const enc = Buffer.alloc(n);
+  for (let i = 0; i < n; i++) {
+    const at = (i * 4) & 28;
+    const d0 = key[at], d1 = key[at + 1];
+    let d2 = ((data[i] << 4) | (data[i] >> 4)) & 255;
+    d2 = (d2 + d0) & 255;
+    d2 = (~d2 ^ d1) & 255;
+    d2 = ((d2 << 3) | (d2 >> 5)) & 255;
+    d2 = (d2 + d1) & 255;
+    d2 = (d2 ^ d0) & 255;
+    enc[n - i - 1] = (~d2) & 255;
+  }
+  const last = enc[n - 1] ^ enc[n - 2];
+  const first = enc[0];
+  enc[0] = ((~last) + first) & 255;
+  enc[1] = ((enc[0] ^ enc[n - 1] ^ 254) + enc[1]) & 255;
+  const shifted = ((enc[1] << 3) | (enc[1] >> 5)) & 255;
+  const fix2 = ((last - first) ^ (shifted ^ 2)) & 255;
+  enc[2] = (enc[2] + fix2) & 255;
+  for (let i = 0; i < n - 4; i++) {
+    const sh = ((enc[i + 2] << 3) | (enc[i + 2] >> 5)) & 255;
+    const temp = (sh ^ enc[i + 1] ^ ((i + 3) & 255)) & 255;
+    enc[i + 3] = (((~temp) & 255) + enc[i + 3]) & 255;
+  }
+  enc[n - 1] ^= enc[n - 2];
+  let sum = 0;
+  for (let i = 1; i < n; i++) sum += enc[i];
+  enc[0] = ((enc[0] ^ enc[1]) + (sum & 255)) & 255;
+  return enc;
+}
+function keyHash(signKey, random) {
+  const buf = Buffer.concat([signKey, le32(random), signKey]);
+  const hash = sm3Sum(buf);
+  const d1 = (random >>> 16) & 255;
+  let d2 = u32(((d1 << 11) | (random >>> 24)));
+  d2 = u32(d2 ^ (d1 >>> 5)); // Go: d1 là byte, phép >> trên uint32(d1)
+  d2 = u32(d2 ^ d1);
+  d2 = u32(~d2);
+  return { hash, seed: le32(d2) };
+}
+
+// --- f13 V5 (biến thể 5: MD5 biến thể; 12: SHA biến thể) ---
+const F13_IV = [0x79e0f2fb, 0xc8b52570, 0xebc2f8cd, 0x7c104d93];
+const F13_FINAL = [0x19be4866, 0xe85986b4, 0xe19b326e, 0x71d1d7d4];
+const F13_PAD = [0x84, 0x96, 0x77, 0x9d, 0xd4, 0x15, 0x0b, 0xf8];
+const F13_K = [
+  0xa7aefe20, 0x7149f1d6, 0x47e4ca07, 0xe9b58f67, 0x93b924de, 0xc614d0f5, 0x38afe0ef, 0xb2bbad73,
+  0xe24444c3, 0x9d3aec9b, 0xdf7b37e4, 0xd8b16d40, 0xf8ac31b8, 0x76b9a90b, 0x31d833ee, 0x953fce64,
+  0x6a6b2b48, 0x8c138276, 0x6d24a010, 0x18da124b, 0xbbeb82ee, 0x39f7ea56, 0x149f4fe1, 0x229946bc,
+  0x0327f309, 0xf4f50e66, 0x62d569aa, 0x78419f92, 0x4db088a7, 0x7430a018, 0xf31d88f4, 0x2f4ed651,
+  0x9b13fe59, 0x45c5910d, 0x374bf0ec, 0xd5a5b69e, 0xefaceb16, 0x714f4811, 0x4c98233b, 0xc9e6e7b1,
+  0xd0623b3f, 0xdf5e4f6f, 0xccb31244, 0xaddab856, 0x6faf9c9e, 0x62804e10, 0x6fa7e29d, 0x7e429d51,
+  0xcdb31e01, 0xb339e419, 0xe497a8a3, 0xebeca6bc, 0x1746cd57, 0xfbf4f54a, 0xd5ea2a8b, 0xb4f02ed2,
+  0x0512b192, 0xefad4d29, 0xd59bec05, 0x2a1436e2, 0xfaea73c1, 0x1ebdbae8, 0x8ff257bd, 0x2d59351d,
+];
+const F13_ORDER = [
+  0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+  0, 10, 5, 14, 3, 4, 15, 13, 6, 1, 12, 8, 9, 7, 11, 2,
+  8, 10, 3, 1, 14, 3, 7, 2, 5, 0, 13, 9, 11, 4, 15, 12,
+  8, 9, 15, 10, 2, 6, 5, 13, 13, 1, 7, 3, 11, 14, 4, 12,
+];
+const F13_SHIFT = [
+  7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+  5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+  4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+  6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+];
+const BR0_TT = [
+  0xebb64faf, 0x07aadcc2, 0xcf3187bf, 0xe01138ff, 0x6d0bfcff, 0x5a30a3be, 0xb41ad638, 0x34180eb8,
+  0xf233eb6f, 0xb1a584cc, 0xccc30dc7, 0x47d1db51, 0xd55653de, 0x70a84fa1, 0x57473c12, 0xf76f0288,
+  0x2c077f0a, 0xda0dcad0, 0xfbb86f6c, 0xfdc4cf00, 0x688a020d, 0xe676c6a6, 0x8cd6338b, 0x1a3c8d0e,
+  0xcce8b06b, 0x6ad0ed0b, 0xa0522717, 0xdc71ac83, 0x2285db71, 0xd5b4dda6, 0x736f8650, 0x6560306c,
+  0x617ce2a6, 0xe423417e, 0x0a40e143, 0x544e4032, 0x88dffb2a, 0x716c1ae0, 0x4c467a88, 0x05b23bb3,
+  0xe1d0b866, 0xbaa3dcb8, 0xae3374d3, 0xc3381a50, 0x1702f75b, 0xfe6da368, 0xf0b4cf48, 0x4e0ffbb8,
+  0x72aad10d, 0x26c53a3d, 0xf2bce0f6, 0xb4557581, 0x4a257fdd, 0x8c3182a2, 0xab0b3b86, 0x3d5dfb14,
+  0x4f103634, 0xd37b52d7, 0x444eff16, 0xeb0a33d1, 0x6ca86f6e, 0x00284ba7, 0x08387cfa, 0x5fb37586,
+];
+const BR0_INIT = [0x7aba4fc8, 0x67166507, 0x6403fa00, 0x340f512f, 984304912, 3005047866, 2874125293, 2152413264];
+const rol32b = (x, n) => { n &= 31; return n === 0 ? u32(x) : u32((x << n) | (x >>> (32 - n))); };
+const ror8 = (v, n) => { n &= 7; return n === 0 ? v : ((v >> n) | (v << (8 - n))) & 255; };
+function getIV(iv, data) {
+  let value = u32(iv);
+  for (let i = 0; i < data.length; i++) {
+    const b = data[i];
+    if ((i & 1) === 0) value = u32((value >>> 4) ^ value ^ u32(value << 6) ^ b);
+    else { const inner = u32((value >>> 7) ^ value ^ u32(b | u32(value << 12))); value = u32(~inner); }
+  }
+  return value;
+}
+function f13Variant(querySM3, bodyMD5, ts) {
+  return getIV(getIV(getIV(0x20230928, querySM3), bodyMD5), le32(ts)) & 15;
+}
+function f13Tail(head) {
+  let h = 0x20220420;
+  for (let i = 0; i < 8; i++) {
+    const cb = head[i];
+    if ((i & 1) === 0) h = u32(u32((h << 7) ^ cb ^ (h >>> 3)) ^ h);
+    else h = u32(~u32(u32((h << 11) | cb) ^ (h >>> 5) ^ h));
+  }
+  const out = le32(h);
+  out[0] &= 0xdb;
+  out[3] ^= 1;
+  return out;
+}
+function f13HeadMD5(querySM3, bodyMD5, ts) {
+  const inp = Buffer.alloc(52);
+  querySM3.copy(inp, 0); bodyMD5.copy(inp, 32); inp.writeUInt32LE(ts, 48);
+  const w = (at) => inp.readUInt32LE(at);
+  const pad = F13_PAD.map((b) => ror8(b, ((ts - 1) >>> 0) & 7));
+  const padW = (o) => (pad[o] | (pad[o + 1] << 8) | (pad[o + 2] << 16) | (pad[o + 3] << 24)) >>> 0;
+  const m = [w(36), w(32), padW(0), w(24), w(40), w(28), padW(4), w(44), w(0), w(4), w(8), 0x1a0, w(48), w(16), w(20), w(12)];
+  const iv = F13_IV.map((v) => ror32b(v, (ts + 2) & 31));
+  let a = iv[0], b = iv[1], c = iv[2], d = iv[3];
+  for (let i = 0; i < 64; i++) {
+    let f;
+    const q = (i / 16) | 0;
+    if (q === 0) f = d ^ (b & (c ^ d));
+    else if (q === 1) f = c ^ (d & (b ^ c));
+    else if (q === 2) f = b ^ c ^ d;
+    else f = c ^ (b | ~d);
+    const k = ror32b(F13_K[i], (ts + 3 + q) & 31);
+    const x = u32(a + f + m[F13_ORDER[i]] + k);
+    const nb = u32(b + rol32b(x, F13_SHIFT[i]));
+    a = d; d = c; c = b; b = nb;
+  }
+  const state = [a, b, c, d];
+  const out = Buffer.alloc(16);
+  for (let i = 0; i < 4; i++) out.writeUInt32LE(u32((iv[i] + state[i]) ^ ror32b(F13_FINAL[i], (ts + 8) & 31)), i * 4);
+  return out;
+}
+function expandWords(data) {
+  const di = [];
+  for (let off = 0; off + 4 <= data.length; off += 4) di.push(data.readUInt32BE(off));
+  let di0 = di[0];
+  for (let i = 0; i < 112; i++) {
+    const di1 = di[i + 1], di14 = di[i + 14];
+    const r1 = rol32b(di1, 14) ^ rol32b(di1, 25) ^ (di1 >>> 3);
+    const r2 = rol32b(di14, 13) ^ rol32b(di14, 15) ^ (di14 >>> 10);
+    di.push(u32(di0 + di[i + 9] + r1 + r2));
+    di0 = di1;
+  }
+  return di;
+}
+function mixRounds(stateIn, rounds, di, tt, ivV1) {
+  let state = stateIn.slice();
+  for (let i = 0; i < rounds[0]; i++) {
+    const base = u32(ivV1 + i);
+    const w = di[base & 127];
+    const ix = (k) => rounds[k];
+    const n1 = ((state[ix(3)] ^ state[ix(4)]) & state[ix(1)]) ^ state[ix(3)];
+    const n2 = rol32b(state[ix(1)], 26) ^ rol32b(state[ix(1)], 21) ^ rol32b(state[ix(1)], 7);
+    const n4 = u32(w + n1 + n2 + tt[base & 63] + state[ix(5)]);
+    const n5 = rol32b(state[ix(2)], 30) ^ rol32b(state[ix(2)], 19) ^ rol32b(state[ix(2)], 10);
+    const n6 = (state[ix(2)] & state[ix(6)]) | ((state[ix(2)] | state[ix(6)]) & state[ix(7)]);
+    const n7 = u32(n5 + n6);
+    const old = state[ix(9)];
+    const last = state[state.length - 1];
+    state = [last, ...state.slice(0, state.length - 1)];
+    state[ix(10)] = u32(n7 + n4);
+    state[ix(8)] = u32(old + n4);
+  }
+  return state;
+}
+function f13HeadSHA(querySM3, bodyMD5, ts) {
+  const seed = 0x9d4a97c2;
+  const count = u32(seed + ts);
+  const table = BR0_TT.map((v) => ror32b(v, (count + 1) & 31));
+  const pad = [0xfa, 0x45, 0x61, 0xd7].map((v) => (((v | (v << 8)) & 0xffff) >>> ((count + 2) & 7)) & 255);
+  const data = Buffer.concat([querySM3, bodyMD5, le32(ts), Buffer.from(pad), Buffer.from([0, 0, 0, 0, 0, 0, 1, 0xa0])]);
+  const words = expandWords(data);
+  const initial = BR0_INIT.map((v) => ror32b(v, count & 31));
+  const state = mixRounds(initial, [96, 1, 3, 4, 0, 6, 5, 2, 0, 7, 7], words, table, seed);
+  const result = Buffer.alloc(32);
+  for (let i = 0; i < 8; i++) result.writeUInt32BE(u32(state[i] + initial[i]), i * 4);
+  const out = Buffer.alloc(16);
+  for (let i = 0; i < 16; i++) out[i] = result[i] ^ result[i + 16];
+  return out;
+}
+function f13V5(querySM3, bodyMD5, ts) {
+  const variant = f13Variant(querySM3, bodyMD5, ts);
+  let head;
+  if (variant === 5) head = f13HeadMD5(querySM3, bodyMD5, ts);
+  else if (variant === 12) head = f13HeadSHA(querySM3, bodyMD5, ts);
+  else return null;
+  return Buffer.concat([head, f13Tail(head)]);
+}
+function newMedusaV5Input(query, body, ts) {
+  const querySM3 = sm3Sum(Buffer.from(query, 'utf8'));
+  const bodyMD5 = body != null ? md5Buf(body) : Buffer.alloc(16);
+  const digest = f13V5(querySM3, bodyMD5, ts);
+  if (!digest) return null;
+  return { querySM3, bodyMD5, digest, ts };
+}
+
+// --- lắp thông điệp medusa + niêm phong ---
+const NOT_SET = '!notset!';
+const NO_PERM = '!noperm!';
+const zigzagB = (v) => { const b = BigInt(v); return (b << 1n) ^ (b >> 63n); };
+const protoSIntF = (tag, v) => Buffer.concat([protoKey(tag, 0), varint(zigzagB(v))]);
+const protoEmptyF = (tag) => Buffer.concat([protoKey(tag, 2), Buffer.from([0])]);
+function protoFloatF(tag, f) {
+  const b = Buffer.alloc(4); b.writeFloatLE(f, 0);
+  return Buffer.concat([protoKey(tag, 5), b]);
+}
+let medusaCounter = null;
+function nextMedusaCount() {
+  if (medusaCounter === null) medusaCounter = 20 + (Date.now() % 100);
+  return ++medusaCounter;
+}
+function medusaDeviceOf(query, deviceID) {
+  const model = queryValue(query, 'device_type');
+  if (!model) return null;
+  const h = crypto.createHash('sha256').update(Buffer.concat([Buffer.from('medusa-device\0', 'utf8'), Buffer.from(deviceID, 'utf8')])).digest();
+  const pick = (i, n) => h.readUInt32LE(i * 4) % n;
+  const f32 = Math.fround;
+  const storage = f32(f32([106.83, 108.57, 229.36, 233.91, 487.62][pick(0, 5)]) + f32(f32(pick(1, 400)) / 1000));
+  const memory = f32(f32([5.37, 7.42, 11.18, 15.07][pick(2, 4)]) + f32(f32(pick(3, 90)) / 1000));
+  const day = 24 * 60 * 60 * 1000;
+  return {
+    AppVersion: queryValue(query, 'version_name'),
+    Model: model,
+    Brand: queryValue(query, 'device_brand'),
+    OSVersion: queryValue(query, 'os_version'),
+    InstallMillis: 1795440816000 - day - pick(4, 20 * day),
+    StorageGB: storage,
+    StorageFreeGB: f32(storage * f32(0.25 + f32(f32(pick(5, 500)) / 1000))),
+    MemoryGB: memory,
+    MemoryFreeGB: f32(0.35 + f32(f32(pick(6, 900)) / 1000)),
+  };
+}
+function medusaV5DeviceBlock(deviceID, env, nowMillis) {
+  const d = env.Device;
+  const str = (tag, s) => pbString(tag, s === '' ? NOT_SET : s);
+  return Buffer.concat([
+    protoSIntF(1, 1), pbString(3, '8662'), pbString(4, deviceID),
+    pbString(5, NOT_SET), pbString(6, NO_PERM),
+    protoSIntF(7, -888888), protoSIntF(8, -888888), protoSIntF(9, 2), protoSIntF(10, -888888),
+    pbString(11, NOT_SET), pbString(12, 'Asia/Shanghai,8'), pbString(13, 'zh_CN'),
+    protoSIntF(14, 8),
+    protoFloatF(16, d.StorageGB), protoFloatF(17, d.StorageFreeGB), protoFloatF(18, d.MemoryGB), protoFloatF(19, d.MemoryFreeGB),
+    protoFloatF(20, d.StorageGB * 2), protoFloatF(21, d.StorageFreeGB * 2),
+    str(22, d.OSVersion), protoSIntF(23, 60), protoSIntF(24, 10),
+    protoSIntF(25, d.InstallMillis), protoSIntF(26, env.LaunchMillis + 540), protoSIntF(27, d.InstallMillis),
+    protoSIntF(28, nowMillis), protoSIntF(29, 1),
+    str(30, d.Model), str(31, d.Brand),
+    pbString(32, NOT_SET), pbString(33, NOT_SET), pbString(34, NOT_SET),
+    str(35, d.Brand), pbString(36, NOT_SET),
+    protoSIntF(38, 3), protoSIntF(40, env.LaunchMillis),
+  ]);
+}
+function medusaV5DeviceEmu(deviceID, env) {
+  const parts = [protoSIntF(1, 1), pbString(3, '8662'), pbString(4, deviceID)];
+  for (let tag = 5; tag <= 40; tag++) {
+    if (tag === 5 || tag === 6 || (tag >= 11 && tag <= 13) || tag === 15 || tag === 22 || (tag >= 30 && tag <= 37)) parts.push(pbString(tag, NOT_SET));
+    else if ((tag >= 7 && tag <= 10) || tag === 14 || (tag >= 23 && tag <= 25) || tag === 27 || tag === 29 || tag === 38) parts.push(protoSIntF(tag, -999999));
+    else if (tag >= 16 && tag <= 21) parts.push(protoFloatF(tag, -999999));
+    else if (tag === 26 || tag === 28 || tag === 40) parts.push(protoSIntF(tag, env.LaunchMillis));
+  }
+  return Buffer.concat(parts);
+}
+function medusaV5EnvMsg(ts, deviceID, env, rnd) {
+  if (env.Device) {
+    let uptime = ts - Math.floor(env.LaunchMillis / 1000);
+    if (uptime < 1) uptime = 1;
+    const version = env.Device.AppVersion === '' ? NOT_SET : env.Device.AppVersion;
+    return Buffer.concat([
+      protoSIntF(1, uptime), pbString(6, 'v04.10.03.04-bugfix'), protoSIntF(7, env.PID), pbString(8, env.Channel),
+      pbBytes(12, medusaV5DeviceBlock(deviceID, env, ts * 1000 + (rnd.Message % 1000))),
+      protoEmptyF(13), pbString(14, version), protoSIntF(15, env.PPID),
+      protoSIntF(18, ts + env.Clock18), protoSIntF(19, ts + env.Clock19), protoSIntF(20, ts + env.Clock20),
+    ]);
+  }
+  return Buffer.concat([
+    pbString(6, 'v04.10.03.04-bugfix'), protoSIntF(7, env.PID), pbString(8, env.Channel),
+    pbBytes(12, medusaV5DeviceEmu(deviceID, env)),
+    protoEmptyF(13), pbString(14, NOT_SET), protoSIntF(15, env.PPID),
+    protoSIntF(18, ts + env.Clock18), protoSIntF(19, ts + env.Clock19), protoSIntF(20, ts + env.Clock20),
+  ]);
+}
+function medusaFlags(env) {
+  return env.Device ? Buffer.from([0x04, 0x05, 0, 0, 0, 0, 0, 0]) : Buffer.from([0x08, 0, 0, 0, 0, 0, 0, 0]);
+}
+function medusaV5Message(input, deviceID, env, rnd) {
+  const ts = input.ts;
+  const unset = 694367;
+  let counters = Buffer.concat([protoSIntF(1, unset), protoSIntF(2, unset), protoSIntF(3, unset), protoSIntF(5, unset)]);
+  let appVersion = Buffer.alloc(0);
+  if (env.Device) {
+    counters = Buffer.concat([protoSIntF(1, nextMedusaCount()), protoSIntF(2, 5), protoSIntF(3, unset), protoSIntF(5, unset)]);
+    appVersion = pbString(7, env.Device.AppVersion);
+  }
+  const json = '{"cmr":16777216,"cmr2":16777216,"un_h":' + env.UnH + ',"vpn":0,"sts":' + env.Sts + ',"kd":0,"fkd":' + env.Fkd + ',"pd":' + env.Pd + ',"lp":' + JSON.stringify(env.Lp) + ',"fl":' + JSON.stringify(env.Fl) + ',"dyn":"","do":0,"tk":true}';
+  return Buffer.concat([
+    pbBytes(1, PB_MAGIC), protoSIntF(2, 5), protoSIntF(3, rnd.Message),
+    pbString(4, '8662'), pbString(5, deviceID), pbString(6, PB_LICENSE),
+    appVersion,
+    pbString(8, 'v04.10.03-ml-android'), protoSIntF(9, 0x040a0300),
+    pbBytes(10, medusaFlags(env)),
+    protoSIntF(12, ts), pbBytes(13, input.digest), pbBytes(14, input.querySM3.subarray(0, 6)),
+    pbBytes(15, counters), protoSIntF(17, ts), pbString(20, 'none'), protoSIntF(21, env.Status),
+    pbBytes(23, medusaV5EnvMsg(ts, deviceID, env, rnd)), pbString(24, json),
+  ]);
+}
+function sealMedusaV5(message, input, rnd, flags) {
+  const ts = input.ts;
+  const { hash, seed } = keyHash(PB_SIGNKEY, rnd.Key);
+  const transformed = Buffer.concat([flags, xmxor(message, hash)]);
+  transformed.reverse();
+  for (let i = 0; i < transformed.length; i++) transformed[i] ^= seed[(~i) & 3];
+  const check = u32(0x18000001 | ((input.querySM3[0] & 63) << 14) | ((input.digest[0] & 63) << 8));
+  const packed = Buffer.concat([Buffer.from([0xca]), le32(rnd.Packed), le32(check), transformed, Buffer.from([(rnd.Key >>> 16) & 255, (rnd.Key >>> 24) & 255])]);
+  const key = md5Buf(PB_SIGNKEY.subarray(0, 16));
+  const iv = md5Buf(PB_SIGNKEY.subarray(16, 32));
+  const encrypted = encryptPlaybackV5(packed, key, iv, ts);
+  const prefix = Buffer.concat([le32(5), PB_MAGIC]);
+  for (let i = 0; i < prefix.length; i++) prefix[i] ^= (ts >>> ((i & 3) * 8)) & 255;
+  return Buffer.concat([prefix, Buffer.from([rnd.Key & 255, (rnd.Key >>> 8) & 255, 0, 1]), encrypted]).toString('base64');
+}
+function assembleMedusaV5(input, deviceID, env, rnd) {
+  return sealMedusaV5(medusaV5Message(input, deviceID, env, rnd), input, rnd, medusaFlags(env));
+}
+// Môi trường tiến trình (cố định từ lần ký đầu, như app thật).
+let medusaEnvCache = null;
+function processMedusaEnv() {
+  if (!medusaEnvCache) {
+    const now = Date.now();
+    medusaEnvCache = {
+      PID: 3000 + (now % 25000), PPID: 500 + (Math.floor(now / 25000) % 700),
+      LaunchMillis: now, Clock18: 766353820, Clock19: 16, Clock20: -1072050540,
+      Channel: 'xiaomi_8662_64', UnH: 2398682137, Sts: 27, Fkd: 1963693275, Pd: 1442983616,
+      Lp: '2|520830913092|521433182354|2078052786776|1081701896',
+      Fl: '0|0|2523408538|2586339478|997724116|0|0|0|0|606600138',
+      Status: 369, Device: null,
+    };
+  }
+  return medusaEnvCache;
+}
+
+// ================= PLAYBACK V5 (multi_video_model) =================
+const PATH_PLAYBACK_V5 = '/novel/player/multi_video_model/player/v1';
+function playbackV5Pairs(p) {
+  const vc = '74332';
+  return [
+    ['device_platform', 'android'], ['os', 'android'], ['ssmix', 'a'], ['_rticket', ''],
+    ['cdid', p.cdid], ['channel', DEVICE.channel], ['aid', APP_ID], ['app_name', 'novelread'],
+    ['version_code', vc], ['version_name', '7.4.3.32'], ['manifest_version_code', vc], ['update_version_code', vc],
+    ['resolution', DEVICE.resolution], ['dpi', DEVICE.dpi], ['device_type', DEVICE.model], ['device_brand', DEVICE.brand],
+    ['language', 'zh'], ['os_api', DEVICE.osApi], ['os_version', DEVICE.osVersion], ['ac', 'wifi'],
+    ['host_abi', 'arm64-v8a'], ['dragon_device_type', 'phone'], ['pv_player', vc],
+    ['compliance_status', '0'], ['need_personal_recommend', '1'], ['player_so_load', '1'], ['is_android_pad_screen', '0'],
+    ['iid', p.installId], ['device_id', p.deviceId],
+  ];
+}
+function playbackV5Body(episodeId) {
+  const json = JSON.stringify({
+    biz_param: { detail_page_version: 0, device_level: 1, disable_digg_stat: false, disable_video_relate_book: false, need_all_video_definition: true, need_mp4_align: false, use_os_player: false, use_server_dns: false, video_platform: 1024 },
+    dr_scene: 'player',
+    mixed_video_id_map: { '1004': [String(episodeId)] },
+  });
+  return zlib.gzipSync(Buffer.from(json, 'utf8'));
+}
+function playbackUserAgent() {
+  return `com.phoenix.read/74332 (Linux; U; Android ${DEVICE.osVersion}; zh_CN; ${DEVICE.model}; Build/${DEVICE.build}; Cronet/TTNetVersion:8d40f833 2026-03-03 QuicVersion:21ac1950 2025-11-18)`;
+}
+function signPlaybackV5(p, nowMillis, gzBody) {
+  const ts = Math.floor(nowMillis / 1000);
+  const pairs = playbackV5Pairs(p);
+  const slot = pairs.findIndex((kv) => kv[0] === '_rticket');
+  let query = '';
+  let input = null;
+  for (let off = 0; off < 1024; off++) {
+    pairs[slot][1] = String(nowMillis + off);
+    query = encodeQuery(pairs);
+    input = newMedusaV5Input(query, gzBody, ts);
+    if (input) break;
+  }
+  if (!input) throw new Error('playback V5: không rơi vào biến thể medusa tính được');
+  const deviceID = queryValue(query, 'device_id');
+  const env = { ...processMedusaEnv(), Device: medusaDeviceOf(query, deviceID) };
+  const rnd = { Message: randU32() & 0x7fffffff, Key: randU32() & 0x7fffffff, Packed: randU32() & 0x7fffffff };
+  const headers = {
+    'x-khronos': String(ts),
+    'x-helios': xHelios(ts, randU32()),
+    'x-medusa': assembleMedusaV5(input, deviceID, env, rnd),
+    'Content-Type': 'application/json; charset=utf-8',
+    'x-ss-stub': md5raw(gzBody).toString('hex').toUpperCase(),
+  };
+  return { query, headers };
+}
+function parsePlaybackModel(env, episodeId) {
+  const data = env.data || {};
+  let modelRaw = data.video_model;
+  if (!modelRaw && data[episodeId]) modelRaw = data[episodeId].video_model;
+  if (!modelRaw && data['1004'] && data['1004'][episodeId]) modelRaw = data['1004'][episodeId].video_model;
+  if (!modelRaw) throw new Error('video_model: không thấy mô hình phát trong phản hồi');
+  const model = typeof modelRaw === 'string' ? JSON.parse(modelRaw) : modelRaw;
+  const seed = model.key_seed || '';
+  let items = [];
+  const vl = model.video_list;
+  if (Array.isArray(vl)) items = vl;
+  else if (vl && typeof vl === 'object') items = Object.keys(vl).sort().map((k) => ({ definition: k, ...vl[k] }));
+  let audioUrl = '';
+  if (!items.length && model.dynamic_video) {
+    items = model.dynamic_video.dynamic_video_list || [];
+    const audios = model.dynamic_video.dynamic_audio_list || [];
+    if (audios.length) audioUrl = playbackURL(audios[0].main_url, seed);
+  }
+  const streams = [];
+  let keyMaterial = '';
+  for (const it of items) {
+    const meta = it.video_meta || {};
+    let url = '';
+    for (const cand of [it.main_url, it.backup_url, it.backup_url_1, it.backup_url_2]) {
+      if (!cand) continue;
+      const dec = playbackURL(cand, seed);
+      if (dec) { url = dec; break; }
+    }
+    let encInfo = it.encrypt_info;
+    if (typeof encInfo === 'string') { try { encInfo = JSON.parse(encInfo); } catch (_) { encInfo = null; } }
+    let spade = '';
+    if (encInfo && encInfo.spade_a) spade = encInfo.spade_a;
+    if (!spade && it.spade_a) spade = it.spade_a;
+    if (!keyMaterial && spade) keyMaterial = spade;
+    streams.push({
+      url,
+      definition: meta.definition || it.definition || '',
+      codec: meta.codec_type || it.codec_type || '',
+      width: meta.vwidth || it.vwidth || 0,
+      height: meta.vheight || it.vheight || 0,
+      size: meta.size || it.size || 0,
+      protected: !!(spade || (encInfo && (encInfo.encrypt || encInfo.kid)) || it.kid || it.gear_des_key),
+    });
+  }
+  const usable = streams.filter((s) => s.url);
+  if (!usable.length) throw new Error('video_model: không có luồng nào dùng được');
+  return { duration: model.video_duration || 0, keyMaterial, streams: usable, audioUrl };
+}
+async function fetchPlaybackV5Api(p, episodeId) {
+  const body = playbackV5Body(episodeId);
+  const { query, headers } = signPlaybackV5(p, Date.now(), body);
+  const full = anonymousHeaders(p, Date.now(), headers);
+  full['User-Agent'] = playbackUserAgent();
+  full['Accept'] = 'application/json; charset=utf-8,application/x-protobuf';
+  full['x-xs-from-web'] = '0';
+  full['Content-Encoding'] = 'gzip';
+  const r = await httpRaw('POST', API_ORIGIN + PATH_PLAYBACK_V5 + '?' + query, full, body, 30000);
+  if (r.status < 200 || r.status >= 300) throw new Error('playback V5: HTTP ' + r.status);
+  const env = checkBusiness(r.body, 'playback V5');
+  return parsePlaybackModel(env, String(episodeId));
+}

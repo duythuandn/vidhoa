@@ -1,0 +1,69 @@
+{
+ "author": "VidHoa",
+ "build": {
+  "appId": "vn.vidhoa.app",
+  "dmg": {
+   "window": {
+    "height": 380,
+    "width": 540
+   }
+  },
+  "files": [
+   "src/**/*",
+   "package.json"
+  ],
+  "mac": {
+   "artifactName": "VidHoa-${version}-${arch}.${ext}",
+   "category": "public.app-category.utilities",
+   "target": [
+    {
+     "arch": [
+      "arm64",
+      "x64"
+     ],
+     "target": "dmg"
+    }
+   ]
+  },
+  "nsis": {
+   "allowToChangeInstallationDirectory": true,
+   "createDesktopShortcut": true,
+   "oneClick": false
+  },
+  "productName": "VidHoa",
+  "win": {
+   "artifactName": "VidHoa-Setup-${version}.${ext}",
+   "target": [
+    {
+     "arch": [
+      "x64"
+     ],
+     "target": "nsis"
+    }
+   ]
+  },
+  "extraResources": [
+   {
+    "from": "HUONG-DAN-CAI-DAT.html",
+    "to": "HUONG-DAN-CAI-DAT.html"
+   }
+  ]
+ },
+ "description": "VidHoa — Tải video đa nền tảng Trung Quốc (Douyin, Bilibili, Xiaohongshu, Kuaishou), không cần đăng nhập",
+ "devDependencies": {
+  "electron": "^39.2.7",
+  "electron-builder": "24.13.3"
+ },
+ "license": "UNLICENSED",
+ "main": "src/main/main.js",
+ "name": "vidhoa",
+ "private": true,
+ "scripts": {
+  "dist:all": "electron-builder --mac dmg --win nsis",
+  "dist:mac": "electron-builder --mac dmg",
+  "dist:win": "electron-builder --win nsis",
+  "start": "electron .",
+  "test:engine": "node test/test-engine.js"
+ },
+ "version": "1.9.27"
+}

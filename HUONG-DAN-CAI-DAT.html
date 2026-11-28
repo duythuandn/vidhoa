@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hướng dẫn cài đặt VidHoa</title>
+<style>
+  body { font-family: -apple-system, "Segoe UI", Arial, sans-serif; max-width: 760px; margin: 0 auto; padding: 32px 22px 60px; color: #1c1c1e; line-height: 1.65; background: #fff; }
+  h1 { font-size: 26px; margin: 0 0 4px; }
+  h2 { font-size: 19px; margin: 34px 0 8px; padding-top: 18px; border-top: 1px solid #e5e5e7; }
+  .sub { color: #6e6e73; margin: 0 0 8px; }
+  ol, ul { padding-left: 22px; }
+  li { margin: 5px 0; }
+  code, .cmd { font-family: ui-monospace, Consolas, monospace; background: #f2f2f4; border: 1px solid #e0e0e2; border-radius: 6px; padding: 1px 6px; font-size: 13.5px; }
+  .cmd { display: block; padding: 10px 12px; margin: 10px 0; overflow-x: auto; white-space: nowrap; }
+  .note { background: #fff7ed; border: 1px solid #fed7aa; border-radius: 10px; padding: 12px 16px; margin: 14px 0; }
+  .ok { background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 10px; padding: 12px 16px; margin: 14px 0; }
+  b.step { color: #c2410c; }
+</style>
+</head>
+<body>
+<h1>Hướng dẫn cài đặt VidHoa</h1>
+<p class="sub">VidHoa — tải video Douyin, Bilibili, Kuaishou, Hongguo… không cần đăng nhập.<br>Tác giả: Tiến Thuận · Facebook: facebook.com/tienthuan.official</p>
+
+<h2>1. Cài trên máy Mac</h2>
+<ol>
+  <li>Mở file <code>VidHoa-...dmg</code> bạn nhận được.</li>
+  <li>Kéo biểu tượng <b>VidHoa</b> vào thư mục <b>Applications (Ứng dụng)</b> trong cửa sổ hiện ra.</li>
+  <li>Vào thư mục Ứng dụng, mở <b>VidHoa</b>.</li>
+</ol>
+<p>Lần mở đầu tiên, máy Mac có thể chặn vì VidHoa là ứng dụng phân phối ngoài App Store và chưa có chữ ký số của Apple. Đây là cơ chế chung của Apple, không phải lỗi máy. Xử lý theo đúng trường hợp bạn gặp:</p>
+
+<p><b class="step">Trường hợp A —</b> hiện thông báo <i>"Apple không thể kiểm tra ứng dụng này có chứa phần mềm độc hại"</i> hoặc <i>"không mở được vì nhà phát triển không xác định"</i>:</p>
+<ol>
+  <li>Mở <b>Cài đặt hệ thống (System Settings)</b> → <b>Quyền riêng tư &amp; Bảo mật (Privacy &amp; Security)</b>.</li>
+  <li>Kéo xuống mục <b>Bảo mật (Security)</b> — có dòng nhắc "VidHoa đã bị chặn…" → bấm <b>Vẫn mở (Open Anyway)</b>.</li>
+  <li>Nhập mật khẩu máy nếu được hỏi → bấm <b>Mở (Open)</b>.</li>
+  <li>Xong. Từ lần sau mở VidHoa bình thường.</li>
+</ol>
+
+<p><b class="step">Trường hợp B —</b> hiện <i>"VidHoa bị hỏng, nên chuyển vào Thùng rác"</i> hoặc ứng dụng tự biến mất:</p>
+<ol>
+  <li>Mở ứng dụng <b>Terminal</b>: bấm <code>Cmd + Space</code>, gõ <code>Terminal</code>, Enter.</li>
+  <li>Dán nguyên dòng lệnh sau vào Terminal rồi bấm Enter:</li>
+</ol>
+<span class="cmd">xattr -dr com.apple.quarantine /Applications/VidHoa.app</span>
+<ol start="3">
+  <li>Mở lại VidHoa — chạy bình thường.</li>
+</ol>
+
+<div class="note"><b>Lần chạy đầu tiên:</b> VidHoa sẽ tự tải thêm 2 công cụ hỗ trợ nhỏ (miễn phí, tự động) — bạn chỉ cần có kết nối mạng ở lần mở đầu, không phải cài thêm gì khác.</div>
+
+<h2>2. Cài trên máy Windows</h2>
+<ol>
+  <li>Chạy file <code>VidHoa-Setup-....exe</code>.</li>
+  <li>Nếu hiện màn hình xanh <i>"Windows protected your PC"</i>: bấm <b>More info (Thông tin thêm)</b> → <b>Run anyway (Vẫn chạy)</b>. Thông báo này xuất hiện với mọi phần mềm ngoài Microsoft Store chưa có chứng chỉ ký số.</li>
+  <li>Bấm Next → Install như bình thường. Xong mở VidHoa từ biểu tượng trên màn hình desktop.</li>
+</ol>
+
+<h2>3. Dùng VidHoa trong 1 phút</h2>
+<ul>
+  <li><b>Trang chủ:</b> dán link video (Douyin, Bilibili, Kuaishou…) vào ô dán link → bấm <b>Kéo về</b>. Hoặc chọn sẵn một bộ phim trong kho Bilibili / phim ngắn Hongguo rồi bấm tải cả bộ.</li>
+  <li><b>Lướt web:</b> mở các trang video ngay trong app như khách (không cần tài khoản), mở video cho chạy rồi bấm <b>"Tải video ở trang này"</b>.</li>
+  <li><b>Thư viện:</b> nơi chứa mọi video đã tải, bấm là mở xem.</li>
+  <li>Video tải về được lưu trong thư mục <b>Downloads/VidHoa</b> (đổi được trong Cài đặt).</li>
+</ul>
+
+<div class="ok"><b>Cần hỗ trợ?</b> Nhắn cho tác giả qua Facebook: <b>facebook.com/tienthuan.official</b> — gửi kèm ảnh chụp màn hình lỗi nếu có, sẽ được hỗ trợ nhanh hơn.</div>
+
+</body>
+</html>
