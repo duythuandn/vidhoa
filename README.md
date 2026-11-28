@@ -1,40 +1,98 @@
-# VidHoa 1.0.0 — App tải video đa nền tảng Trung Quốc (Mac + Windows)
+# VidHoa
 
-Tải video từ Douyin, Bilibili, Xiaohongshu, Kuaishou, Weibo, TikTok, YouTube.
-**Không cần đăng nhập, không cần tài khoản Trung Quốc.** Giao diện kiểu web xem phim theo bản thiết kế đã duyệt ngày 28/11/2026.
+**App desktop (macOS + Windows) tải video từ các nền tảng Trung Quốc — không cần đăng nhập, không cần tài khoản Trung Quốc.**
 
-## Tính năng
-- Dán link (hoặc cả đoạn văn chia sẻ) → tự nhận nền tảng, hiện thẻ video, chọn 480p/720p/1080p/4K, Tải ngay hoặc Chỉ lấy MP3
-- Dán link kênh Bilibili / bộ sưu tập → kéo toàn bộ danh sách về dạng lưới tập như web phim → "Tải tất cả" hoặc tick chọn từng tập
-- Theo dõi tác giả: bấm "Kiểm tra video mới" → có tập mới tự thêm vào hàng đợi tải
-- Hàng đợi tải: nhiều video cùng lúc (1–3), tiến độ + tốc độ + thời gian còn lại, tạm dừng / tải tiếp / xoá
-- Thư viện: tìm kiếm, mở thư mục, chép sang thư mục DubAI để lồng tiếng
-- Lịch sử tải thành công / lỗi (lỗi dịch sang tiếng người)
-- Cài đặt: thư mục tải, chất lượng mặc định, số tải cùng lúc, cookie khách từ Chrome/Edge/Firefox (cho Douyin/Xiaohongshu — chỉ là cookie khách ghé web, KHÔNG phải đăng nhập), thư mục DubAI
-- Engine 3 lớp: yt-dlp (tự tải bản mới nhất lần đầu chạy) → parser SSR riêng cho Kuaishou → cookie khách từ trình duyệt cho Douyin/XHS. Ghép hình/tiếng bằng ffmpeg hệ thống hoặc bản trong thư mục bin của app.
+VidHoa kéo toàn bộ video của một tác giả / một bộ phim về app dưới dạng lưới poster như web xem phim, bấm một nút là tải tất cả. App chạy hoàn toàn bằng **phiên khách ẩn danh** — không tài khoản, không cookie cá nhân, không đăng nhập dưới bất kỳ hình thức nào.
 
-## Cách chạy trên Mac của Tiến (bản dev, chưa đóng gói)
+> A guest-only desktop downloader for Chinese video platforms (Bilibili, Douyin, Kuaishou, Hongguo short dramas...). No account, no login — paste a link or pull a whole channel/series and download everything.
+
+## Nguồn hỗ trợ
+
+| Nguồn | Trạng thái |
+|---|---|
+| **Bilibili** | Tải lẻ tới 1080p, kéo toàn bộ kênh UP chủ, kho phim bộ (khách tối đa 480p, tập Hội viên cần Premium) |
+| **Douyin** | Tải qua trình duyệt khách tích hợp (bắt luồng ở tầng mạng) |
+| **Hongguo (phim ngắn)** | Kho phim trong app, lấy đủ các tập mở cho khách |
+| **Kuaishou** | Dán link video để tải (parser không cần đăng nhập) |
+| **YouTube / TikTok / Weibo...** | Qua yt-dlp |
+| AcFun / Tencent / iQIYI / MGTV / Youku | Dán link qua yt-dlp — nội dung VIP/khoá vùng có thể không tải được |
+| Xiaohongshu | **Không hỗ trợ** — nền tảng chặn phiên khách ở tầng máy chủ (bắt đăng nhập) |
+
+## Tính năng chính
+
+- **Dán link là tải**: dán link hoặc cả đoạn văn chia sẻ → app tự nhận nền tảng, hiện thẻ video, chọn chất lượng và tải.
+- **Kéo cả kênh / cả bộ**: dán link kênh Bilibili hoặc mở một bộ Hongguo → toàn bộ video hiện dạng lưới tập → *Tải tất cả* hoặc chọn từng tập.
+- **Lướt web phiên khách**: trình duyệt tích hợp với nút "Tải video ở trang này" (đường tải chính cho Douyin).
+- **Hàng đợi tải**: tối đa 5 video cùng lúc, có tiến độ / tốc độ / tạm dừng / tải tiếp.
+- **Thư viện**: ảnh bìa tự cắt từ video, tìm kiếm, mở thư mục; **Lịch sử** tải thành công / lỗi với thông báo lỗi bằng tiếng người.
+- **Theo dõi tác giả**: kiểm tra video mới của tác giả đã lưu.
+- Giao diện sáng / tối / theo máy, cài đặt lưu ngay khi thay đổi.
+- App **tự tải yt-dlp và ffmpeg** ở lần chạy đầu — người dùng không cần cài thêm gì.
+
+## Tải bản cài
+
+Vào mục **[Releases](../../releases)** của repo này để tải bản mới nhất:
+
+- macOS: `VidHoa-<version>-arm64.dmg` (Mac chip Apple M1/M2/M3...) hoặc `VidHoa-<version>-x64.dmg` (Mac Intel)
+- Windows: `VidHoa-Setup-<version>.exe`
+
+App chưa có chữ ký số nên lần mở đầu tiên hệ điều hành sẽ cảnh báo — xem cách qua trong file hướng dẫn cài đặt đi kèm trong app (mục Cài đặt → Hướng dẫn cài đặt) hoặc [HUONG-DAN-DONG-GOI-VA-CAI-DAT.md](HUONG-DAN-DONG-GOI-VA-CAI-DAT.md).
+
+## Hướng dẫn
+
+- [Hướng dẫn sử dụng](HUONG-DAN-SU-DUNG.md) — các luồng dùng chính và xử lý sự cố thường gặp.
+- [Hướng dẫn đóng gói & cài đặt](HUONG-DAN-DONG-GOI-VA-CAI-DAT.md) — build thủ công trên máy và qua GitHub Actions.
+
+## Chạy từ mã nguồn
+
+Yêu cầu: Node.js 20+.
+
 ```bash
-cd vidhoa-app
+git clone https://github.com/duythuandn/vidhoa.git
+cd vidhoa
 npm install
 npm start
 ```
-Lần đầu mở app sẽ tự tải engine yt-dlp (cần mạng). Muốn có ffmpeg chất lượng ghép tốt nhất: `brew install ffmpeg` (không có vẫn chạy, yt-dlp tự dùng bản sẵn có nếu tìm thấy).
 
-## Đóng gói bản cài
+Đóng gói bản cài:
+
 ```bash
-npm run dist:mac   # ra dist/VidHoa-1.0.0-arm64.dmg (chạy trên Mac Apple Silicon)
-npm run dist:win   # ra dist/VidHoa-Setup-1.0.0.exe (chạy lệnh này trên Windows, hoặc trên Mac có wine)
+npm run dist:mac   # .dmg (arm64 + x64) — cần biến CSC_IDENTITY_AUTO_DISCOVERY=false khi chưa có chứng chỉ Apple
+npm run dist:win   # .exe (nên chạy trên máy Windows)
 ```
-Lưu ý: bản .dmg chưa ký Apple Developer nên lần đầu mở trên Mac cần chuột phải → Mở (Open) để qua Gatekeeper.
 
-## Test engine (không cần mở giao diện)
-```bash
-npm run test:engine
+Repo có sẵn GitHub Actions (`.github/workflows/build.yml`): vào tab **Actions → Build VidHoa → Run workflow** là máy chủ GitHub tự build cả .dmg lẫn .exe và để ở mục **Artifacts**.
+
+## Cấu trúc dự án
+
 ```
-Test bằng link thật: bóc link từ văn share, nhận diện nền tảng, probe Bilibili, kéo kênh Bilibili, probe + tải file thật Kuaishou, thông báo lỗi cookie Douyin.
+src/main/            Tiến trình chính Electron
+  main.js            Cửa sổ, IPC, hàng đợi tải, kiểm chứng file sau tải
+  preload.js         Cầu nối an toàn renderer ↔ main
+  engine/
+    parse.js         Nhận diện nền tảng từ link
+    ytdlp.js         Tải/gọi yt-dlp + ffmpeg
+    kuaishou.js      Parser SSR Kuaishou (không đăng nhập)
+    catalog.js       Kho phim bộ + video hot Bilibili
+    hongguo.js       Kho phim ngắn Hongguo (dữ liệu SSR)
+    hongguo_api.js   API app Hongguo bằng thiết bị khách ẩn danh (ký yêu cầu)
+src/renderer/        Giao diện (HTML/CSS/JS thuần)
+build/               Icon đóng gói
+test/                Test engine
+```
 
-## Giới hạn đã biết (từ test thật 28/11/2026)
-- Douyin/Xiaohongshu: nếu chưa có cookie khách, app báo lỗi hướng dẫn vào Cài đặt chọn trình duyệt — mở 2 trang đó bằng Chrome 1 lần rồi thử lại. Một số link Xiaohongshu phải là link chia sẻ đầy đủ (có mã trong link).
-- Bilibili: không tài khoản tối đa 1080p thường; bản 1080p+/4K cần tài khoản Premium của chính Bilibili (app không can thiệp). Gọi kéo kênh dồn dập có thể bị Bilibili chặn tạm (412) — app tự chờ và thử lại 1 lần.
-- Nội dung trả phí/DRM (phim VIP Youku/iQiyi/Tencent) không hỗ trợ.
+## Đóng góp
+
+Mọi đóng góp đều được chào đón: mở Issue khi gặp lỗi (kèm link video và ảnh chụp màn hình nếu có), gửi Pull Request khi sửa lỗi hoặc thêm nguồn mới. Nguyên tắc không thay đổi của dự án: **chỉ phiên khách — không đăng nhập, không tài khoản, không cookie cá nhân của người dùng.**
+
+## Lưu ý pháp lý
+
+VidHoa là công cụ tải video cho mục đích **cá nhân**. Hãy tôn trọng bản quyền của tác giả và điều khoản sử dụng của từng nền tảng; không dùng video tải về cho mục đích thương mại khi chưa có quyền. Tác giả dự án không chịu trách nhiệm cho việc sử dụng sai mục đích.
+
+## Tác giả
+
+**Tiến Thuận** — [Facebook](https://www.facebook.com/tienthuan.official) · Một sản phẩm trong hệ sinh thái [VoxStudio](https://www.voxstudio.vn)
+
+## Giấy phép
+
+[MIT](LICENSE)
