@@ -76,4 +76,78 @@ async function seriesDetail(seriesId) {
   return { id: String(seriesId), title: title || ('Hongguo ' + seriesId), cover, desc, total, accessible: accessible || episodes.length, episodes, protected: !!prot };
 }
 
-module.exports = { listHome, seriesDetail };
+// ---------- Kho phim: thể loại / xếp hạng / tìm kiếm (dữ liệu SSR + API web, không ký) ----------
+// Trang thể loại /category/<slug> và xếp hạng /rank/<slug> nhúng sẵn danh sách trong
+// _ROUTER_DATA (recommendList / rankList) kèm phân trang tường minh; tìm kiếm có API
+// nội bộ /api/search/result của chính trang web. Đều là dữ liệu công khai cho khách.
+function extractJsonArray(html, key) {
+  const i = html.indexOf('"' + key + '"');
+  if (i < 0) return null;
+  const start = html.indexOf('[', i);
+  if (start < 0) return null;
+  let depth = 0, inStr = false, esc = false;
+  for (let k = start; k < html.length; k++) {
+    const c = html[k];
+    if (esc) { esc = false; continue; }
+    if (c === '\\') { esc = true; continue; }
+    if (c === '"') { inStr = !inStr; continue; }
+    if (inStr) continue;
+    if (c === '[') depth++;
+    else if (c === ']') { depth--; if (depth === 0) { try { return JSON.parse(html.slice(start, k + 1)); } catch (_) { return null; } } }
+  }
+  return null;
+}
+function totalPagesOf(html) {
+  const m = /"totalPages":(\d+)/.exec(html);
+  return m ? parseInt(m[1], 10) : 1;
+}
+function normCatItem(it) {
+  return {
+    id: String(it.series_id || ''), title: it.series_name || '',
+    cover: it.series_cover || '', episodeCount: parseInt(it.episode_cnt || '0', 10) || 0,
+    score: it.rating ? String(it.rating) : '', desc: it.series_intro || '',
+    tags: Array.isArray(it.tags) ? it.tags.slice(0, 4) : [],
+    rightText: it.episode_right_text || '',
+  };
+}
+async function listCategory(slug, page) {
+  const p = Math.max(1, parseInt(page || '1', 10) || 1);
+  const html = await fetchText(BASE + '/category/' + slug + (p > 1 ? '?page=' + p : ''));
+  const arr = extractJsonArray(html, 'recommendList') || [];
+  return { items: arr.map(normCatItem).filter((x) => x.id), page: p, totalPages: totalPagesOf(html) };
+}
+async function listRank(slug, page) {
+  const p = Math.max(1, parseInt(page || '1', 10) || 1);
+  const html = await fetchText(BASE + '/rank/' + slug + (p > 1 ? '?page=' + p : ''));
+  const arr = extractJsonArray(html, 'rankList') || [];
+  const items = arr.map((it) => ({
+    id: String(it.seriesId || it.id || ''), title: it.title || '', cover: it.cover || '',
+    episodeCount: Array.isArray(it.episodeVids) ? it.episodeVids.length : 0,
+    rank: it.rank || 0, heat: it.heatText || '', desc: it.description || '',
+    tags: Array.isArray(it.tags) ? it.tags.slice(0, 4) : [],
+  })).filter((x) => x.id);
+  return { items, page: p, totalPages: totalPagesOf(html) };
+}
+async function searchWeb(query, page) {
+  const p = Math.max(1, parseInt(page || '1', 10) || 1);
+  const url = BASE + '/api/search/result?aid=8662&query=' + encodeURIComponent(String(query || '').slice(0, 80)) + '&page=' + p;
+  const r = await fetch(url, { headers: { 'User-Agent': UA, 'Accept': 'application/json', 'Referer': BASE + '/' }, signal: AbortSignal.timeout(20000) });
+  if (!r.ok) throw new Error('Tìm kiếm Hongguo trả lỗi HTTP ' + r.status);
+  const j = await r.json();
+  const items = [];
+  for (const row of (j.searchList || [])) {
+    const vd = row && row.video_data;
+    if (!vd || !vd.series_id) continue;
+    let heat = '';
+    try { heat = (typeof vd.hot_score_data === 'string' ? JSON.parse(vd.hot_score_data.replace(/'/g, '"')) : vd.hot_score_data || {}).text || ''; } catch (_) {}
+    items.push({
+      id: String(vd.series_id), title: vd.series_title || vd.series_name || row.name || '',
+      cover: vd.series_cover || '', episodeCount: parseInt(vd.episode_cnt || '0', 10) || 0,
+      score: vd.rating ? String(vd.rating) : '', desc: vd.series_intro || '', heat,
+      tags: [], rightText: vd.episode_right_text || '',
+    });
+  }
+  return { items, page: p, totalPages: parseInt(j.totalPages || '1', 10) || 1, total: parseInt(j.totalCount || '0', 10) || 0, hasMore: !!j.hasMore };
+}
+
+module.exports = { listHome, seriesDetail, listCategory, listRank, searchWeb };

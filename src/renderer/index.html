@@ -23,46 +23,80 @@
     </nav>
     <div class="side-spacer"></div>
     <button class="nav-item" data-view="settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h8"/><path d="M18 7h2"/><circle cx="15" cy="7" r="2.2"/><path d="M4 17h2"/><path d="M12 17h8"/><circle cx="9" cy="17" r="2.2"/></svg>Cài đặt</button>
-    <div class="side-foot"><span class="status-dot"></span><span>Không cần đăng nhập</span><span class="side-ver">v1.9.27</span></div>
+    <button class="side-donate" id="side-donate"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20.3C6.9 16.4 3.6 13.2 3.6 9.7 3.6 7.1 5.6 5.1 8.1 5.1c1.6 0 3.1.9 3.9 2.2.8-1.3 2.3-2.2 3.9-2.2 2.5 0 4.5 2 4.5 4.6 0 3.5-3.3 6.7-8.4 10.6Z"/></svg>Ủng hộ tác giả</button>
+    <div class="side-foot"><span class="status-dot"></span><span>Không cần đăng nhập</span><span class="side-ver">v1.9.81</span></div>
   </aside>
 
   <main id="main">
     <!-- TRANG CHỦ -->
     <section class="view active" id="view-home">
+      <div class="home-top">
       <div class="paste-bar">
         <input id="paste-input" type="text" placeholder="Dán link Douyin, Bilibili, Xiaohongshu, Kuaishou... hoặc link trang tác giả / bộ sưu tập">
         <button id="paste-btn" class="btn-primary">↓ Kéo về</button>
       </div>
-      <div id="probe-result"></div>
-      <div class="author-banner">
-        <img class="author-avatar" src="author.jpg" alt="">
-        <div class="author-meta">
-          <div class="author-name">Tiến Thuận</div>
-          <div class="author-sub">Tác giả của VidHoa · facebook.com/tienthuan.official</div>
+      <div class="toolbar">
+        <div class="src-dd" id="src-grid">
+          <button class="src-dd-btn" id="src-dd-btn"><span class="src-dd-label">Nguồn</span><span class="src-dd-name" id="src-dd-name">Hồng Quả</span><span class="src-dd-caret">▾</span></button>
+          <div class="src-menu hidden" id="src-menu">
+            <div class="src-menu-h">Trong app</div>
+            <button class="src-item src-card cur" data-src="hgcat" data-name="Hồng Quả"><span class="src-check">✓</span><span class="src-item-name">Hồng Quả</span><span class="src-item-sub">Kho phim ngắn</span></button>
+            <button class="src-item src-card" data-src="catalog" data-name="Bilibili"><span class="src-check">✓</span><span class="src-item-name">Bilibili</span><span class="src-item-sub">Phim bộ + video</span></button>
+            <button class="src-item src-card" data-src="xfcat" data-name="Tây Phạn"><span class="src-check">✓</span><span class="src-item-name">Tây Phạn</span><span class="src-item-sub">Kho phim ngắn</span></button>
+            <button class="src-item src-card" data-src="hmcat" data-name="Hà Mã"><span class="src-check">✓</span><span class="src-item-name">Hà Mã</span><span class="src-item-sub">Kho phim ngắn</span></button>
+            <div class="src-sep"></div>
+            <div class="src-menu-h">Lướt web · phiên khách</div>
+            <button class="src-item src-card" data-src="web:https://www.douyin.com/jingxuan" data-name="Douyin"><span class="src-check">✓</span><span class="src-item-name">Douyin</span></button>
+            <button class="src-item src-card" data-src="web:https://www.kuaishou.com/new-reco" data-name="Kuaishou"><span class="src-check">✓</span><span class="src-item-name">Kuaishou</span></button>
+            <button class="src-item src-card" data-src="web:https://www.tiktok.com/" data-name="TikTok"><span class="src-check">✓</span><span class="src-item-name">TikTok</span></button>
+            <div class="src-sep"></div>
+            <div class="src-menu-h">Dán link vào ô trên cùng</div>
+            <div class="src-grid2">
+              <button class="src-item src-card" data-src="paste" data-name="YouTube"><span class="src-check">✓</span><span class="src-item-name">YouTube</span></button>
+              <button class="src-item src-card" data-src="paste" data-name="Weibo"><span class="src-check">✓</span><span class="src-item-name">Weibo</span></button>
+              <button class="src-item src-card" data-src="paste" data-name="AcFun"><span class="src-check">✓</span><span class="src-item-name">AcFun</span></button>
+              <button class="src-item src-card" data-src="paste" data-name="Tencent"><span class="src-check">✓</span><span class="src-item-name">Tencent</span></button>
+              <button class="src-item src-card" data-src="paste" data-name="iQIYI"><span class="src-check">✓</span><span class="src-item-name">iQIYI</span></button>
+              <button class="src-item src-card" data-src="paste" data-name="MGTV"><span class="src-check">✓</span><span class="src-item-name">MGTV</span></button>
+              <button class="src-item src-card" data-src="paste" data-name="Youku"><span class="src-check">✓</span><span class="src-item-name">Youku</span></button>
+              <button class="src-item src-card src-item-off" data-src="xhs-blocked" data-name="Xiaohongshu"><span class="src-check">✓</span><span class="src-item-name">Xiaohongshu</span></button>
+            </div>
+            <div class="src-menu-foot">Xiaohongshu: khách bị chặn từ máy chủ</div>
+          </div>
         </div>
-        <button class="btn-quiet" id="author-profile-btn">Profile</button>
-        <button class="btn-primary" id="author-fb-btn">Facebook</button>
+        <div class="search-bar">
+          <input id="gq" type="text" placeholder="Tìm phim trên Hồng Quả + Bilibili — nhập tên phim (tiếng Trung, ví dụ: 温夜潮湿）">
+          <button id="gq-btn" class="btn-primary">Tìm phim</button>
+        </div>
       </div>
-      <h2 class="section-title">Nguồn tải</h2>
-      <div class="src-grid" id="src-grid">
-        <button class="src-card" data-src="catalog"><span class="src-tile">B</span><span class="src-name">Bilibili</span><span class="src-tag">Trong app</span></button>
-        <button class="src-card" data-src="web:https://www.douyin.com/jingxuan"><span class="src-tile">D</span><span class="src-name">Douyin</span><span class="src-tag">Lướt web</span></button>
-        <button class="src-card" data-src="xhs-blocked"><span class="src-tile">X</span><span class="src-name">Xiaohongshu</span><span class="src-tag">Khách bị chặn</span></button>
-        <button class="src-card" data-src="web:https://www.kuaishou.com/new-reco"><span class="src-tile">K</span><span class="src-name">Kuaishou</span><span class="src-tag">Lướt web</span></button>
-        <button class="src-card" data-src="web:https://www.tiktok.com/"><span class="src-tile">T</span><span class="src-name">TikTok</span><span class="src-tag">Lướt web</span></button>
-        <button class="src-card" data-src="paste"><span class="src-tile">YT</span><span class="src-name">YouTube</span><span class="src-tag">Dán link</span></button>
-        <button class="src-card" data-src="paste"><span class="src-tile">W</span><span class="src-name">Weibo</span><span class="src-tag">Dán link</span></button>
-        <button class="src-card" data-src="paste"><span class="src-tile">A</span><span class="src-name">AcFun</span><span class="src-tag">Dán link</span></button>
-        <button class="src-card" data-src="paste"><span class="src-tile">Te</span><span class="src-name">Tencent Video</span><span class="src-tag">Dán link</span></button>
-        <button class="src-card" data-src="paste"><span class="src-tile">iQ</span><span class="src-name">iQIYI</span><span class="src-tag">Dán link</span></button>
-        <button class="src-card" data-src="paste"><span class="src-tile">M</span><span class="src-name">MGTV</span><span class="src-tag">Dán link</span></button>
-        <button class="src-card" data-src="paste"><span class="src-tile">Y</span><span class="src-name">Youku</span><span class="src-tag">Dán link</span></button>
-        <button class="src-card" data-src="hgcat"><span class="src-tile">H</span><span class="src-name">Hongguo · Hồng Quả</span><span class="src-tag">Trong app</span></button>
       </div>
+      <div id="probe-result"></div>
+      <div id="search-results" class="hidden">
+        <h2 class="section-title">Kết quả tìm kiếm <button class="btn-quiet" id="search-clear">✕ Đóng</button></h2>
+        <h3 class="sub-h">Hồng Quả</h3>
+        <div id="sr-hg" class="poster-grid"></div>
+        <h3 class="sub-h" id="sr-bb-h">Bilibili · Phim bộ</h3>
+        <div id="sr-bb" class="poster-grid"></div>
+        <h3 class="sub-h">Bilibili · Video</h3>
+        <div id="sr-bv" class="poster-grid"></div>
+        <h3 class="sub-h">Tây Phạn</h3>
+        <div id="sr-xf" class="poster-grid"></div>
+      </div>
+      <div id="home-browse">
 
-      <h2 class="section-title" id="hg-section">Phim ngắn Hongguo <span class="muted" style="font-size:12px;font-weight:400">红果短剧 · mỗi bộ mở miễn phí 5 tập đầu, không cần đăng nhập</span></h2>
+      <h2 class="section-title" id="hg-section">Phim ngắn Hongguo <span class="muted" style="font-size:12px;font-weight:400">红果短剧 · kho phim khách, không cần đăng nhập</span></h2>
+      <div class="cat-tabs" id="hg-tabs">
+        <button data-hgtab="cat:real-drama" class="sel">Phim người đóng</button>
+        <button data-hgtab="cat:ai-drama">Phim AI</button>
+        <button data-hgtab="cat:comic-drama">Hoạt hình</button>
+        <button data-hgtab="rank:hot-drama">Hot tổng hợp</button>
+        <button data-hgtab="rank:hot-real-drama">Hot người đóng</button>
+        <button data-hgtab="rank:hot-comic-drama">Hot hoạt hình</button>
+        <button data-hgtab="rank:hot-ai-drama">Hot AI</button>
+      </div>
       <div id="hg-grid" class="poster-grid"><p class="empty">Đang tải danh sách Hongguo…</p></div>
-      <h2 class="section-title">Kho phim bộ Bilibili — bấm vào bộ là tải cả bộ</h2>
+      <div style="text-align:center;margin:14px 0 6px"><button class="btn" id="hg-more" style="display:none">Xem thêm</button></div>
+      <h2 class="section-title" id="cat-section">Kho phim bộ Bilibili — bấm vào bộ là tải cả bộ</h2>
       <div class="cat-tabs" id="cat-tabs">
         <button data-t="2" class="sel">Phim bộ</button>
         <button data-t="4">Hoạt hình</button>
@@ -75,12 +109,20 @@
       <h2 class="section-title">Video đang hot trên Bilibili — bấm vào là tải luôn</h2>
       <div id="popular-grid" class="video-grid"><p class="empty">Đang tải video hot...</p></div>
       <button class="btn-quiet hidden" id="pop-more">Xem thêm video hot</button>
+      <h2 class="section-title" id="xf-section">Phim ngắn Tây Phạn <span class="muted" style="font-size:12px;font-weight:400">西饭短剧 · khách không cần đăng nhập · tập mở tải trọn, tập khoá chỉ có bản rút gọn</span></h2>
+      <div class="cat-tabs" id="xf-tabs"></div>
+      <div id="xf-grid" class="poster-grid"><p class="empty">Đang tải danh sách Tây Phạn…</p></div>
+      <div style="text-align:center;margin:14px 0 6px"><button class="btn" id="xf-more" style="display:none">Xem thêm</button></div>
+      <h2 class="section-title" id="hm-section">Phim ngắn Hà Mã <span class="muted" style="font-size:12px;font-weight:400">河马剧场 · web chính thức · chỉ tải được các tập miễn phí (thường là 5 tập đầu)</span></h2>
+      <div class="cat-tabs" id="hm-tabs"></div>
+      <div id="hm-grid" class="poster-grid"><p class="empty">Đang tải danh sách Hà Mã…</p></div>
       <h2 class="section-title">Bộ phim đã kéo về</h2>
       <div id="home-series" class="poster-row"></div>
       <h2 class="section-title">Tác giả đang theo dõi</h2>
       <div id="home-authors" class="author-row"></div>
       <h2 class="section-title">Đang tải</h2>
       <div id="home-downloading"></div>
+      </div>
     </section>
 
     <!-- LƯỚT WEB (phiên khách, không đăng nhập) -->
@@ -171,12 +213,24 @@
         </div>
         <div class="set-row">
           <div class="set-info"><div class="set-title">Tác giả</div><div class="set-desc">VidHoa được làm bởi Tiến Thuận</div></div>
-          <div class="set-ctl"><button class="btn-quiet" id="set-author-fb" style="flex:1">Facebook · Tiến Thuận</button></div>
+          <div class="set-ctl"><button class="btn-quiet" id="set-author-fb" style="flex:1">Facebook · Tiến Thuận</button><button class="btn-quiet" id="set-author-donate" style="flex:1">Ủng hộ · Donate</button></div>
         </div>
         <div class="set-foot"><span class="muted">Mọi thay đổi có hiệu lực và được lưu ngay, không cần bấm lưu.</span><span id="set-msg" class="muted"></span></div>
       </div>
     </section>
   </main>
+</div>
+<div id="donate-modal" class="hidden">
+  <div class="donate-card">
+    <button class="donate-x" id="donate-x" title="Đóng">✕</button>
+    <div class="donate-title">VidHoa miễn phí là nhờ bạn ủng hộ</div>
+    <p class="donate-text">Bạn đã tải <b id="donate-count">5</b> video bằng VidHoa. App không quảng cáo, không thu phí — nếu thấy hữu ích, hãy ủng hộ tác giả một ly cà phê để app tiếp tục được phát triển nhé.</p>
+    <label class="donate-never-row"><input type="checkbox" id="donate-never"> Không hiển thị lại</label>
+    <div class="donate-actions">
+      <button class="btn-quiet" id="donate-later">Để sau</button>
+      <button class="btn-primary" id="donate-go">Ủng hộ tác giả</button>
+    </div>
+  </div>
 </div>
 <div id="toast" class="hidden"></div>
 <script src="app.js"></script>

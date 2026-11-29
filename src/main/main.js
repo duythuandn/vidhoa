@@ -3,12 +3,16 @@ const { app, BrowserWindow, ipcMain, dialog, shell, session } = require('electro
 const { execFile, spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
+const https = require('https');
 const parse = require('./engine/parse');
 const ytdlp = require('./engine/ytdlp');
 const ks = require('./engine/kuaishou');
 const catalog = require('./engine/catalog');
 const hongguo = require('./engine/hongguo');
+const xifan = require('./engine/xifan');
+const hema = require('./engine/hema');
 const hongguoApi = require('./engine/hongguo_api');
+const bili = require('./engine/bilibili');
 
 // ---------- Kho dữ liệu (JSON trong userData) ----------
 function dataDir() { const d = app.getPath('userData'); fs.mkdirSync(d, { recursive: true }); return d; }
@@ -23,7 +27,7 @@ function settings() {
 const queue = []; // {id,url,platform,title,thumbnail,status,percent,speed,eta,file,error,audioOnly,quality,proc}
 let running = 0;
 let win = null;
-function pushState() { if (win) win.webContents.send('state', snapshot()); }
+function pushState() { try { if (win && !win.isDestroyed() && win.webContents && !win.webContents.isDestroyed()) win.webContents.send('state', snapshot()); } catch (_) {} }
 function fileUrl(p) { return 'file://' + p.split('/').map(encodeURIComponent).join('/'); }
 function snapshot() {
   return { queue: queue.map(({ proc, ...rest }) => rest), library: readJson('library.json', []).map((x) => ({ ...x, thumbUrl: x.thumb ? fileUrl(x.thumb) : '' })), authors: readJson('authors.json', []), history: readJson('history.json', []), settings: settings() };
@@ -39,7 +43,7 @@ function ensureThumb(item) {
   if (!fs.existsSync(item.file)) return;
   const dir = path.join(dataDir(), 'thumbs'); fs.mkdirSync(dir, { recursive: true });
   const out = path.join(dir, Buffer.from(item.file).toString('base64').replace(/[^a-zA-Z0-9]/g, '').slice(-42) + '.jpg');
-  if (fs.existsSync(out)) { setLibThumb(item.file, out); if (item.suspectV !== 2) checkSuspect(item.file); return; }
+  if (fs.existsSync(out)) { setLibThumb(item.file, out); if (item.suspectV !== 3) checkSuspect(item.file); return; }
   thumbBusy.add(item.file);
   execFile(ytdlp.ffmpegPath(), ['-y', '-ss', '00:00:01', '-i', item.file, '-frames:v', '1', '-q:v', '3', out], { timeout: 45000 }, (err) => {
     thumbBusy.delete(item.file);
@@ -88,12 +92,16 @@ async function framesBlank(file) {
   if (!bufs.length) return false; // không trích được khung -> không kết luận
   const stats = bufs.map(frameStats);
   if (stats.every((s) => s.var < 10)) return true; // mọi khung đều trơn một màu (slate đen/xám)
-  if (b1 && b2 && b1.length === b2.length) {
-    const s1 = frameStats(b1);
-    let d = 0; for (let i = 0; i < b1.length; i++) d += Math.abs(b1[i] - b2[i]);
-    const mad = d / b1.length;
-    if (s1 && s1.var > 40 && mad > 30) return true; // nhiễu ngẫu nhiên (khung sau không liên quan khung trước)
-  }
+  // Nhiễu mã hoá (CENC chưa giải mã): điểm ảnh kề nhau hỗn loạn trong TỪNG khung —
+  // đo độ lệch điểm kề theo hàng ngang: hình thật ~5-15, nhiễu ngẫu nhiên ~60+.
+  // (Bản cũ so 2 khung cách 1 giây: phim ngắn cắt cảnh liên tục nên khung thật cũng
+  // lệch mạnh -> báo nhầm file tốt, đã dính thật 29/11 với tập 6 qua kênh SDK.)
+  const spatialMad = (buf) => {
+    const W = 48; let d = 0; let n = 0;
+    for (let i = 0; i < buf.length - 1; i++) { if ((i + 1) % W === 0) continue; d += Math.abs(buf[i] - buf[i + 1]); n++; }
+    return n ? d / n : 0;
+  };
+  if (bufs.every((b) => spatialMad(b) > 40)) return true;
   return false;
 }
 function probeDurationSec(file) {
@@ -105,7 +113,54 @@ function probeDurationSec(file) {
 // Cổng kiểm chứng sau tải (trị dứt điểm vụ bắt nhầm luồng): file phải ĐỦ DÀI (chặn bản
 // xem thử 10 giây của Hongguo) và HÌNH KHÔNG ĐEN/XÁM. Không đạt -> runJob tự thử luồng
 // dự phòng tiếp theo thay vì giao file hỏng cho người dùng.
+// Chuẩn hoá khả năng phát: file yt-dlp về có thể là AV1/VP9 + Opus trong vỏ MP4 —
+// QuickTime/macOS không phát được cặp đó dù chọn định dạng đã ưu tiên H.264 (có video
+// YouTube không có sẵn bản H.264 ở độ cao yêu cầu). Đo codec thật, lệch chuẩn thì
+// chuyển mã bằng ffmpeg tại chỗ (chỉ chuyển luồng nào lệch), giữ nguyên file gốc nếu lỗi.
+function streamCodecs(file) {
+  return new Promise((res) => execFile(ytdlp.ffmpegPath(), ['-i', file], { timeout: 30000 }, (_e, _o, stderr) => {
+    const s = stderr || '';
+    // ffmpeg đời mới in "Stream #0:0[0x1](und): Video: av1 ..." — phải chấp cả ngoặc vuông mã luồng,
+    // bản cũ thiếu nên không khớp được gì, khâu chuyển mã hóa mù (đã kiểm chứng trên file thật 29/11).
+    const v = /Stream #\d+:\d+(?:\[[^\]]*\])?(?:\([^)]*\))?: Video: ([a-z0-9]+)/i.exec(s) || /: Video: ([a-z0-9]+)/i.exec(s);
+    const a = /Stream #\d+:\d+(?:\[[^\]]*\])?(?:\([^)]*\))?: Audio: ([a-z0-9]+)/i.exec(s) || /: Audio: ([a-z0-9]+)/i.exec(s);
+    res({ v: v ? v[1].toLowerCase() : '', a: a ? a[1].toLowerCase() : '' });
+  }));
+}
+async function ensurePlayable(file, job) {
+  try {
+    if (!file || job.audioOnly || !/\.mp4$/i.test(file)) return file;
+    const { v, a } = await streamCodecs(file);
+    const vBad = v && !/^(avc1|h264)$/.test(v);
+    const aBad = a && !/^(aac|mp4a|mp3)$/.test(a);
+    if (!vBad && !aBad) return file;
+    const out = file.replace(/\.mp4$/i, '') + '.conv.mp4';
+    grabLog({ kind: 'transcode', v, a, file: path.basename(file) });
+    await new Promise((resolve, reject) => {
+      const args = ['-y', '-i', file, '-map', '0:v:0', '-map', '0:a:0?'];
+      if (vBad) args.push('-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20'); else args.push('-c:v', 'copy');
+      if (aBad) args.push('-c:a', 'aac', '-b:a', '160k'); else args.push('-c:a', 'copy');
+      args.push('-movflags', '+faststart', out);
+      const proc = spawn(ytdlp.ffmpegPath(), args, { windowsHide: true });
+      job.proc = proc;
+      proc.on('error', reject);
+      proc.on('close', (code) => (code === 0 ? resolve() : reject(new Error('ffmpeg chuyển mã lỗi ' + code))));
+    });
+    fs.unlinkSync(file);
+    fs.renameSync(out, file);
+    return file;
+  } catch (e) {
+    grabLog({ kind: 'transcode-fail', err: String(e.message || e).slice(0, 140) });
+    return file;
+  }
+}
+function hasVideoStream(file) {
+  return new Promise((res) => execFile(ytdlp.ffmpegPath(), ['-i', file], { timeout: 30000 }, (_e, _o, stderr) => res(/Stream #\d+:\d+.*Video:/.test(stderr || ''))));
+}
 async function verifyDownload(file, minDur) {
+  // File chỉ có tiếng (bắt nhầm luồng audio của các trang phát hình/tiếng rời kiểu Douyin)
+  // là file hỏng — cổng đo khung hình không bắt được vì chẳng có khung nào mà đo.
+  if (!(await hasVideoStream(file))) return { ok: false, reason: 'file chỉ có tiếng, không có hình — bắt nhầm luồng audio' };
   if (minDur) {
     const d = await probeDurationSec(file);
     if (d && d < minDur) return { ok: false, reason: 'chỉ dài ' + Math.round(d) + ' giây — nghi bản xem thử hoặc luồng lỗi' };
@@ -115,31 +170,127 @@ async function verifyDownload(file, minDur) {
 }
 async function checkSuspect(file) {
   const blank = await framesBlank(file);
-  updateLib(file, { suspect: blank, suspectChecked: true, suspectV: 2 });
+  updateLib(file, { suspect: blank, suspectChecked: true, suspectV: 3 });
 }
 function backfillThumbs() {
   for (const it of readJson('library.json', [])) {
     ensureThumb(it);
-    // suspectV: bản kiểm chứng đo điểm ảnh là v2 — file nào mới đo bằng cách cũ (đo dung
+    // suspectV: bản kiểm chứng đo điểm ảnh là v3 — file nào mới đo bằng cách cũ (đo dung
     // lượng JPEG, đã trượt file rác) thì đo lại bằng cách mới khi mở app.
-    if (it.thumb && it.suspectV !== 2) checkSuspect(it.file);
+    if (it.thumb && it.suspectV !== 3) checkSuspect(it.file);
   }
+}
+
+// Tải 1 file theo chunk Range với 4 kết nối song song — CDN Douyin bóp tốc kết nối đơn
+// của ffmpeg thảm hại (đo thật 29/11: 0,39x thời gian thực, video 5 phút tải ~12 phút).
+// Trình duyệt nhanh vì nó mở nhiều kết nối; ở đây làm giống vậy. Không hỗ trợ Range
+// thì lùi về tải thẳng 1 kết nối.
+const CHROME_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+function downloadChunked(url, dest, headers, onProgress, registerProc) {
+  return new Promise((resolve, reject) => {
+    let cancelled = false;
+    const live = new Set();
+    if (registerProc) registerProc({ kill: () => { cancelled = true; for (const r of live) { try { r.destroy(new Error('Đã tạm dừng')); } catch (_) {} } } });
+    const started = Date.now();
+    let doneBytes = 0; let totalBytes = 0;
+    const liveCounters = new Set();
+    const report = () => {
+      if (!onProgress || !totalBytes) return;
+      let got = doneBytes; for (const c of liveCounters) got += c.n;
+      onProgress({ percent: Math.round((got / totalBytes) * 1000) / 10, speed: ((got / 1048576) / Math.max(1, (Date.now() - started) / 1000)).toFixed(1) + ' MiB/s' });
+    };
+    // Mở 1 response (theo redirect), gọi onResp(resp) khi có header; đếm byte trực tiếp vào counter.
+    const openResp = (u, range, redirects, counter) => new Promise((res2, rej2) => {
+      const req = https.get(u, { headers: { 'User-Agent': CHROME_UA, ...(headers || {}), ...(range ? { Range: range } : {}) } }, (resp) => {
+        live.delete(req);
+        if ([301, 302, 303, 307, 308].includes(resp.statusCode) && resp.headers.location && redirects < 4) { resp.resume(); return res2(openResp(resp.headers.location, range, redirects + 1, counter)); }
+        if (counter) resp.on('data', (c) => { counter.n += c.length; report(); });
+        res2(resp);
+      });
+      live.add(req);
+      req.setTimeout(45000, () => req.destroy(new Error('Hết thời gian chờ CDN')));
+      req.on('error', rej2);
+    });
+    const readAll = (resp) => new Promise((res2, rej2) => { const parts = []; resp.on('data', (c) => parts.push(c)); resp.on('end', () => res2(Buffer.concat(parts))); resp.on('error', rej2); });
+    (async () => {
+      const probe = await openResp(url, 'bytes=0-0', 0, null);
+      const cr = /bytes \d+-\d+\/(\d+)/.exec(probe.headers['content-range'] || '');
+      totalBytes = cr ? parseInt(cr[1], 10) : 0;
+      if (probe.statusCode !== 206 || !totalBytes) {
+        // CDN không cho tải theo đoạn (trả 200 nguyên file): dùng luôn response này,
+        // ghi đĩa dạng stream + báo tiến độ theo từng gói — không dồn cả file vào RAM.
+        if (probe.statusCode !== 200) { probe.resume(); throw new Error('HTTP ' + probe.statusCode); }
+        totalBytes = parseInt(probe.headers['content-length'] || '0', 10);
+        await new Promise((res2, rej2) => {
+          const out = fs.createWriteStream(dest);
+          probe.on('data', (c) => { doneBytes += c.length; report(); });
+          probe.on('error', rej2);
+          out.on('error', rej2);
+          out.on('finish', () => out.close(() => res2()));
+          probe.pipe(out);
+        });
+        if (cancelled) throw new Error('Đã tạm dừng');
+        return resolve(dest);
+      }
+      await readAll(probe); // xả 1 byte dò
+      const CH = 4 * 1024 * 1024;
+      const n = Math.ceil(totalBytes / CH);
+      const fd = fs.openSync(dest, 'w');
+      const writeAt = (buf, pos) => new Promise((res2, rej2) => fs.write(fd, buf, 0, buf.length, pos, (e) => (e ? rej2(e) : res2())));
+      let next = 0;
+      const worker = async () => {
+        while (next < n && !cancelled) {
+          const i = next++;
+          const start = i * CH; const end = Math.min(totalBytes - 1, start + CH - 1);
+          let done = false;
+          for (let att = 0; att < 3 && !done && !cancelled; att++) {
+            const counter = { n: 0 };
+            try {
+              liveCounters.add(counter);
+              const resp = await openResp(url, 'bytes=' + start + '-' + end, 0, counter);
+              const body = await readAll(resp);
+              if (resp.statusCode !== 206 || body.length !== end - start + 1) throw new Error('chunk lỗi HTTP ' + resp.statusCode);
+              await writeAt(body, start);
+              doneBytes += body.length; done = true; report();
+            } catch (e) { if (att === 2) throw e; await new Promise((r) => setTimeout(r, 800)); }
+            finally { liveCounters.delete(counter); }
+          }
+        }
+      };
+      try { await Promise.all([worker(), worker(), worker(), worker()]); }
+      finally { try { fs.closeSync(fd); } catch (_) {} }
+      if (cancelled) throw new Error('Đã tạm dừng');
+      resolve(dest);
+    })().catch(reject);
+  });
+}
+// Ghép hình + tiếng từ 2 file LOCAL (đã tải xong) — tức thì, không qua mạng.
+function muxLocalFiles(videoFile, audioFile, outPath, registerProc) {
+  return new Promise((resolve, reject) => {
+    const proc = spawn(ytdlp.ffmpegPath(), ['-y', '-i', videoFile, '-i', audioFile, '-c', 'copy', '-bsf:a', 'aac_adtstoasc', outPath], { windowsHide: true });
+    if (registerProc) registerProc(proc);
+    proc.on('error', reject);
+    proc.on('close', (code) => (code === 0 ? resolve(outPath) : reject(new Error('ffmpeg ghép file lỗi (mã ' + code + ')'))));
+  });
 }
 
 // Tải bằng ffmpeg: luồng playlist (m3u8/mpd) nó tự ghép các đoạn; luồng track rời
 // kiểu DASH của Hongguo (media-video-*/media-audio-* — file mp4 THẬT nhưng URL không
 // có đuôi) thì truyền thêm audioUrl để ghép hình + tiếng thành 1 file hoàn chỉnh.
-function downloadPlaylist(url, outPath, referer, registerProc, audioUrl, onProgress, decKey) {
+function downloadPlaylist(url, outPath, referer, registerProc, audioUrl, onProgress, decKey, ua) {
   return new Promise((resolve, reject) => {
     // -rw_timeout: CDN đứng im quá 20 giây là cắt ngay (bản cũ ffmpeg treo vô hạn ở bước
     // dò luồng thứ 2 vì thiếu Referer — job đứng 0% mãi, đã dính thật 28/11).
     // decKey: luồng mã hoá CENC (Hongguo protectedPlayback) — ffmpeg giải mã ngay khi ghép.
+    // ua: User-Agent của phiên app/SDK — CDN app chỉ cấp file cho đúng UA này.
     const args = ['-y', '-rw_timeout', '20000000'];
     if (decKey) args.push('-decryption_key', decKey);
+    if (ua) args.push('-user_agent', ua);
     if (referer) args.push('-headers', 'Referer: ' + referer + '\r\n');
     args.push('-i', url);
     if (audioUrl) {
       if (decKey) args.push('-decryption_key', decKey);
+      if (ua) args.push('-user_agent', ua);
       if (referer) args.push('-headers', 'Referer: ' + referer + '\r\n');
       args.push('-i', audioUrl);
     }
@@ -206,9 +357,23 @@ async function runJob(job) {
       // Luồng nào hỏng thì tự chuyển luồng kế; tất cả đều hỏng thì vẫn giao file đầu tiên
       // nhưng gắn cờ "nghi lỗi hình" trong thư viện, thay vì báo tải thất bại.
       const safe = (job.title || job.platform || 'video').replace(/[\\/:*?"<>|]/g, '').slice(0, 80) || 'video';
-      const referer = { douyin: 'https://www.douyin.com/', xiaohongshu: 'https://www.xiaohongshu.com/', kuaishou: 'https://www.kuaishou.com/', bilibili: 'https://www.bilibili.com/', hongguo: 'https://hongguoduanju.com/', web: '' }[job.platform] || '';
+      // Luồng kênh app/SDK (có ua riêng): CDN app cấp file theo đúng UA của phiên,
+      // gắn Referer web vào là bị 403 — bỏ Referer, chỉ mang UA.
+      const referer = job.ua ? '' : ({ douyin: 'https://www.douyin.com/', xiaohongshu: 'https://www.xiaohongshu.com/', kuaishou: 'https://www.kuaishou.com/', bilibili: 'https://www.bilibili.com/', hongguo: 'https://hongguoduanju.com/', web: '' }[job.platform] || '');
       const outPath = path.join(outDir, safe + ' [' + job.id + '].mp4');
-      const cands = [job.directUrl, ...((job.altUrls || []).filter((u) => u && u !== job.directUrl))].slice(0, 4);
+      let cands = [job.directUrl, ...((job.altUrls || []).filter((u) => u && u !== job.directUrl))].slice(0, 4);
+      // Trang phát hình/tiếng rời (Douyin): luồng hình media-video-* và luồng tiếng media-audio-*
+      // phải đi CẶP — hình làm luồng chính, tiếng truyền kèm để ffmpeg ghép. Bắt tiếng làm luồng
+      // chính là ra file chỉ có tiếng không hình (đã dính thật 29/11, file Douyin 7MB toàn tiếng).
+      if (!job.audioUrl) {
+        const vi = cands.findIndex((u) => /\/media-video-/.test(u));
+        const ai = cands.findIndex((u) => /\/media-audio-/.test(u));
+        if (vi >= 0 && ai >= 0) {
+          job.audioUrl = cands[ai];
+          const v = cands[vi];
+          cands = [v, ...cands.filter((_u, i) => i !== vi && i !== ai)];
+        }
+      }
       let lastErr = null; let badFile = null;
       file = null;
       for (const cand of cands) {
@@ -216,12 +381,28 @@ async function runJob(job) {
           const isStream = /\.(m3u8|mpd)(\?|$)/i.test(cand) || /\/media-(video|audio)-/i.test(cand) || !!job.audioUrl;
           if (isStream) {
             const au = (job.audioUrl && (cand === cands[0] || /\/media-video-/i.test(cand))) ? job.audioUrl : undefined;
-            await downloadPlaylist(cand, outPath, referer, (proc) => { job.proc = proc; }, au, (p) => { job.percent = p.percent; pushState(); }, job.decKey || undefined);
+            let paired = false;
+            // Cặp hình/tiếng rời KHÔNG mã hoá: tải song song theo chunk rồi ghép local —
+            // nhanh gấp nhiều lần ffmpeg kéo thẳng từ CDN (nó chỉ có 1 kết nối, bị bóp tốc).
+            if (au && !job.decKey) {
+              const tmpV = outPath + '.vt'; const tmpA = outPath + '.at';
+              try {
+                const hdrs = referer ? { Referer: referer } : {};
+                await downloadChunked(cand, tmpV, hdrs, (p) => { job.percent = p.percent; job.speed = p.speed; pushState(); }, (proc) => { job.proc = proc; });
+                await downloadChunked(au, tmpA, hdrs, null, (proc) => { job.proc = proc; });
+                await muxLocalFiles(tmpV, tmpA, outPath, (proc) => { job.proc = proc; });
+                paired = true;
+              } catch (e) {
+                if (/Đã tạm dừng/.test(e.message || '')) throw e;
+                grabLog({ kind: 'chunked-fallback', err: String(e.message || e).slice(0, 120) });
+              } finally { try { fs.unlinkSync(tmpV); } catch (_) {} try { fs.unlinkSync(tmpA); } catch (_) {} }
+            }
+            if (!paired) await downloadPlaylist(cand, outPath, referer, (proc) => { job.proc = proc; }, au, (p) => { job.percent = p.percent; pushState(); }, job.decKey || undefined, job.ua || undefined);
           } else {
             await ks.downloadDirect(cand, outPath,
               (p) => { job.percent = p.percent; job.speed = p.speed; pushState(); },
               (proc) => { job.proc = proc; },
-              referer ? { Referer: referer } : undefined);
+              job.ua ? { 'User-Agent': job.ua } : (referer ? { Referer: referer } : undefined));
             if (job.decKey) await decryptFile(outPath, job.decKey, referer);
           }
           const v = await verifyDownload(outPath, job.minDur || 0);
@@ -240,13 +421,28 @@ async function runJob(job) {
           file = outPath; job.suspect = true;
         } else throw lastErr || new Error('Không tải được video từ trang này');
       }
+    } else if (job.platform === 'bilibili') {
+      // Engine Bilibili riêng (WBI + buvid khách) là đường chính; yt-dlp chỉ là dự phòng khi engine riêng rớt.
+      const dlOpts = {
+        outDir, quality: job.quality || s.quality, audioOnly: job.audioOnly,
+        onProgress: (p) => { job.percent = p.percent; job.speed = p.speed; job.eta = p.eta; pushState(); },
+        registerProc: (c) => { job.proc = c; },
+        log: (m) => { job.speed = m; pushState(); },
+      };
+      try { file = await bili.download(job.url, dlOpts); }
+      catch (eBili) {
+        try { file = await ytdlp.download(job.url, { ...dlOpts, ...common }); }
+        catch (_) { throw eBili; }
+      }
     } else {
       file = await ytdlp.download(job.url, {
         outDir, quality: job.quality || s.quality, audioOnly: job.audioOnly, ...common,
         onProgress: (p) => { job.percent = p.percent; job.speed = p.speed; job.eta = p.eta; pushState(); },
         registerProc: (c) => { job.proc = c; },
       });
+      file = await ensurePlayable(file, job);
     }
+    if (!file || !fs.existsSync(file)) throw new Error('Tải xong nhưng không tìm thấy file kết quả — hãy thử tải lại');
     job.status = 'done'; job.percent = 100; job.file = file;
     const item = { title: job.title, platform: job.platform, url: job.url, file, thumbnail: job.thumbnail || '', downloadedAt: new Date().toISOString(), seriesId: job.seriesId || null, suspect: !!job.suspect, suspectChecked: !!job.suspect };
     addLibrary(item); addHistory({ ...item, ok: true });
@@ -278,7 +474,55 @@ ipcMain.handle('catalog', async (_e, seasonType, page) => catalog.listSeries(sea
 ipcMain.handle('popular', async (_e, page) => catalog.listPopular(page || 1));
 ipcMain.handle('season', async (_e, seasonId) => catalog.seasonDetail(seasonId));
 ipcMain.handle('hongguo-list', async () => hongguo.listHome());
-ipcMain.handle('hongguo-series', async (_e, id) => hongguo.seriesDetail(id));
+ipcMain.handle('hongguo-catalog', async (_e, kind, slug, page) => kind === 'rank' ? hongguo.listRank(String(slug), page) : hongguo.listCategory(String(slug), page));
+ipcMain.handle('hongguo-search', async (_e, query, page) => hongguo.searchWeb(String(query || ''), page));
+ipcMain.handle('bili-search', async (_e, query) => bili.searchAll(String(query || '')));
+ipcMain.handle('xifan-categories', async () => xifan.categories());
+ipcMain.handle('xifan-catalog', async (_e, cat, offset) => xifan.listCategory(cat, offset || 0));
+ipcMain.handle('xifan-search', async (_e, kw, page) => xifan.search(String(kw || ''), page || 1));
+ipcMain.handle('xifan-series', async (_e, source, id) => xifan.seriesDetail(String(source), String(id)));
+ipcMain.handle('xifan-resolve', async (_e, playUrl) => xifan.resolvePlay(String(playUrl)));
+ipcMain.handle('hema-home', async () => hema.home());
+ipcMain.handle('hema-browse', async (_e, typeId) => hema.browse(String(typeId)));
+ipcMain.handle('hema-series', async (_e, id) => hema.seriesDetail(String(id)));
+ipcMain.handle('hongguo-series', async (_e, id) => {
+  const d = await hongguo.seriesDetail(id);
+  // Nối danh sách tập ĐẦY ĐỦ từ kênh API app (video_detail đã lấy được trọn 78/78 tập
+  // trong test 28/11) vào danh sách web (web khách chỉ lộ ~5 tập mở). Tập ngoài danh sách
+  // web được đánh dấu viaApi — bấm tải sẽ đi qua kênh app (hongguo-resolve), lấy được hay
+  // không do cổng phát của Hongguo quyết định trên IP người dùng, app thử thật từng tập.
+  try {
+    if (!hgApiReady) { hongguoApi.init({ profilePath: path.join(dataDir(), 'hongguo-device.json'), logger: (e) => grabLog(e) }); hgApiReady = true; }
+    const api = await hongguoApi.getSeriesEpisodes(String(id));
+    if (api && api.episodes && api.episodes.length > d.episodes.length) {
+      const byN = new Map(d.episodes.map((e) => [e.n, e]));
+      d.episodes = api.episodes.map((e) => {
+        const web = byN.get(e.n);
+        if (web) { if (!web.cover && e.cover) web.cover = e.cover; if (!web.duration && e.duration) web.duration = e.duration; return web; }
+        return { n: e.n, vid: '', apiId: e.id, duration: e.duration || 0, cover: e.cover || '', title: 'Tập ' + e.n, playerUrl: 'https://hongguoduanju.com/player/' + id, viaApi: true };
+      }).sort((a, b) => a.n - b.n);
+      if (api.title && !d.title) d.title = api.title;
+      d.total = Math.max(d.total || 0, api.episodes.length);
+      d.apiEpisodes = api.episodes.length;
+    }
+  } catch (e) { grabLog({ kind: 'hg-api-list-fail', series: String(id), msg: e.message }); }
+  return d;
+});
+// Kênh web chính thức dự phòng cho tập MỞ: POST fallback-play-info với mã tập web
+// (v1_...) trả file MP4 360p TRỌN TẬP (đã kiểm chứng 29/11: tập 2 Ôn Dạ Triều Thấp
+// 123,5 giây, h264+aac) — không cần kênh app, không cần bắt luồng. Tập ngoài vùng
+// mở trả lỗi public_fallback_unavailable.
+ipcMain.handle('hongguo-fallback', async (_e, vid) => {
+  const r = await fetch('https://hongguoduanju.com/api/video/protected/fallback-play-info', {
+    method: 'POST',
+    headers: { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36', 'Accept': 'application/json', 'Content-Type': 'application/json', 'Referer': 'https://hongguoduanju.com/' },
+    body: JSON.stringify({ item_id: String(vid) }),
+    signal: AbortSignal.timeout(15000),
+  });
+  const data = await r.json().catch(() => null);
+  if (!r.ok || !data || !data.main_url) throw new Error('Kênh web dự phòng không cấp tập này' + (data && data.error ? ' (' + data.error + ')' : ''));
+  return { url: data.main_url };
+});
 let hgApiReady = false;
 ipcMain.handle('hongguo-resolve', async (_e, seriesId, epN) => {
   if (!hgApiReady) { hongguoApi.init({ profilePath: path.join(dataDir(), 'hongguo-device.json'), logger: (e) => grabLog(e) }); hgApiReady = true; }
@@ -286,22 +530,111 @@ ipcMain.handle('hongguo-resolve', async (_e, seriesId, epN) => {
 });
 ipcMain.handle('get-state', () => snapshot());
 
+// Bilibili: engine riêng (WBI/buvid) là đường chính, yt-dlp là dự phòng — dùng chung cho mọi điểm kéo kênh/video.
+async function enrichBiliEntries(ch) {
+  // Đường dự phòng (yt-dlp phẳng) hay trả tập chỉ có mã BV, không tên/không ảnh bìa —
+  // bổ sung tên + ảnh + thời lượng bằng API view (nhẹ, chạy 5 luồng) cho các tập thiếu.
+  const need = (ch.entries || []).filter((e) => !e.thumbnail || !e.title || e.title === e.id).slice(0, 120);
+  for (let i = 0; i < need.length; i += 5) {
+    await Promise.all(need.slice(i, i + 5).map(async (e) => {
+      try { const v = await bili.probe(e.url); if (v.title) e.title = v.title; if (v.thumbnail) e.thumbnail = v.thumbnail; if (v.duration) e.duration = v.duration; if (v.uploader) e.uploader = v.uploader; } catch (_) {}
+    }));
+  }
+  if ((!ch.channelTitle || ch.channelTitle === 'Bộ sưu tập') && ch.entries[0] && ch.entries[0].uploader) ch.channelTitle = ch.entries[0].uploader;
+  return ch;
+}
+async function probeChannelSmart(url, limit = 60) {
+  if (parse.detectPlatform(url).id === 'bilibili') {
+    let ch = null;
+    try { ch = await bili.probeChannel(url, limit); }
+    catch (eBili) { try { ch = await ytdlp.probeChannel(url, limit); } catch (_) { throw eBili; } }
+    return enrichBiliEntries(ch);
+  }
+  return ytdlp.probeChannel(url, limit);
+}
+// Douyin: yt-dlp bị chặn ở dấu vân tay request nên mở trang video trong cửa sổ khách ẨN
+// (cùng phiên persist:guest với Lướt web), chờ trang tự phát rồi bắt luồng ở tầng mạng +
+// src của thẻ video — trả về link file trực tiếp để tải ngay tại Trang chủ, khỏi nhảy qua Lướt web.
+async function probeDouyinHidden(url) {
+  const startedAt = Date.now();
+  const w = new BrowserWindow({ show: false, width: 900, height: 640, webPreferences: { partition: 'persist:guest', backgroundThrottling: false } });
+  try { w.webContents.setAudioMuted(true); } catch (_) {}
+  let cap = { src: '', poster: '', title: '' };
+  try {
+    await w.loadURL(url).catch(() => {});
+    for (let i = 0; i < 14; i++) {
+      await new Promise((r) => setTimeout(r, 1500));
+      try {
+        const c = await w.webContents.executeJavaScript(`(() => {
+          const vids = [...document.querySelectorAll('video')];
+          const playing = vids.find((v) => !v.paused && v.currentTime > 0) || vids[0];
+          const og = document.querySelector('meta[property="og:title"]');
+          const ogi = document.querySelector('meta[property="og:image"]');
+          const desc = document.querySelector('[data-e2e="video-desc"]');
+          return { src: (playing && playing.currentSrc) || '', poster: (playing && playing.poster) || (ogi && ogi.content) || '', title: (og && og.content) || (desc && desc.innerText) || document.title || '' };
+        })()`);
+        if (c) { cap = { src: c.src || cap.src, poster: c.poster || cap.poster, title: c.title || cap.title }; }
+      } catch (_) {}
+      if (cap.src && /^https?:/.test(cap.src)) break;
+      // Luồng ở tầng mạng cũng tính là bắt được — nhưng chờ thêm 1 vòng cho tiêu đề/ảnh bìa kịp có
+      const net = [...mediaMap.values()].filter((m) => m.lastAt >= startedAt && /douyinvod|video\/tos/i.test(m.url));
+      if (net.length && i >= 3) break;
+    }
+  } finally { try { w.destroy(); } catch (_) {} }
+  const since = [...mediaMap.values()].filter((m) => m.lastAt >= startedAt);
+  const byRecency = (arr) => arr.sort((a, b) => b.lastAt - a.lastAt).map((m) => m.url);
+  const vUrls = byRecency(since.filter((m) => /\/media-video-/.test(m.url)));
+  const aUrls = byRecency(since.filter((m) => /\/media-audio-/.test(m.url)));
+  const prog = byRecency(since.filter((m) => /douyinvod|video\/tos/i.test(m.url) && !/\/media-(video|audio)-/.test(m.url)));
+  // Douyin phát hình/tiếng rời: ưu tiên cặp media-video + media-audio (runJob tự ghép);
+  // không có track rời mới dùng luồng nguyên (progressive) hoặc src của thẻ video.
+  let direct = ''; let audioUrl; let alts = [];
+  if (vUrls.length) { direct = vUrls[0]; audioUrl = aUrls[0]; alts = [...vUrls.slice(1), ...prog]; }
+  else if (cap.src && /^https?:/.test(cap.src)) { direct = cap.src; alts = prog; }
+  else { direct = prog[0]; alts = prog.slice(1); }
+  if (!direct) return null;
+  grabLog({ kind: 'douyin-hidden-probe', url: truncUrl(url), direct: truncUrl(direct), audio: audioUrl ? truncUrl(audioUrl) : '', alts: alts.length });
+  return { title: (cap.title || 'Video Douyin').slice(0, 100), uploader: '', duration: 0, thumbnail: cap.poster || '', heights: [], directUrl: direct, altUrls: [...new Set(alts)].slice(0, 3), audioUrl };
+}
+
+async function probeVideoSmart(url, extra = {}) {
+  if (parse.detectPlatform(url).id === 'bilibili' && bili.parseBvid(url)) {
+    try { return await bili.probe(url); }
+    catch (eBili) { try { return await ytdlp.probe(url, extra); } catch (_) { throw eBili; } }
+  }
+  return ytdlp.probe(url, extra);
+}
+
 ipcMain.handle('probe-link', async (_e, text) => {
   const urls = parse.extractUrls(text);
   if (!urls.length) throw new Error('Không thấy link nào trong nội dung đã dán.');
-  const url = urls[0];
+  let url = urls[0];
   const platform = parse.detectPlatform(url);
+  // Douyin: link copy từ trang chủ/trang tuyển chọn có dạng ?modal_id=<id> — yt-dlp không nhận,
+  // phải đổi về URL chuẩn /video/<id> (trước đây chỉ có ở đường Lướt web, đường dán link bị sót).
+  const mid = /[?&](?:modal_id|aweme_id)=(\d+)/.exec(url);
+  if (platform.id === 'douyin' && mid) url = 'https://www.douyin.com/video/' + mid[1];
   if (parse.isChannelUrl(url) || platform.id === 'bilibili' && /space\.bilibili/.test(url)) {
-    const ch = await ytdlp.probeChannel(url, 60);
+    const ch = await probeChannelSmart(url, 1000);
     return { kind: 'channel', platform: platform.id, platformName: platform.name, url, ...ch };
   }
   if (platform.id === 'kuaishou') {
     const info = await ks.probe(url);
     return { kind: 'video', platform: platform.id, platformName: platform.name, url, ...info };
   }
-  const info = await ytdlp.probe(url, { cookiesFromBrowser: settings().cookiesFromBrowser || undefined });
-  if (info.isPlaylist) { const ch = await ytdlp.probeChannel(url, 60); return { kind: 'channel', platform: platform.id, platformName: platform.name, url, ...ch }; }
-  return { kind: 'video', platform: platform.id, platformName: platform.name, url, ...info };
+  // Douyin dán link: kèm cookie khách của phiên lướt (nếu có) như đường Lướt web — thiếu nó yt-dlp hay bị chặn.
+  let cookiesFile;
+  if (platform.id === 'douyin') { try { cookiesFile = await exportGuestCookies(url); } catch (_) {} }
+  let info;
+  try {
+    info = await probeVideoSmart(url, { cookiesFile: cookiesFile || undefined, cookiesFromBrowser: cookiesFile ? undefined : (settings().cookiesFromBrowser || undefined) });
+  } catch (e) {
+    // yt-dlp gãy (chặn dấu vân tay) → bắt luồng bằng cửa sổ khách ẩn, tải ngay tại Trang chủ.
+    if (platform.id === 'douyin') { const h = await probeDouyinHidden(url).catch(() => null); if (h) return { kind: 'video', platform: platform.id, platformName: platform.name, url, ...h }; }
+    throw e;
+  }
+  if (info.isPlaylist) { const ch = await probeChannelSmart(url, 1000); return { kind: 'channel', platform: platform.id, platformName: platform.name, url, ...ch }; }
+  return { kind: 'video', platform: platform.id, platformName: platform.name, url, cookiesFile: cookiesFile || undefined, ...info };
 });
 
 ipcMain.handle('enqueue', (_e, data) => enqueue(data));
@@ -390,7 +723,7 @@ ipcMain.handle('browse-grab', async (_e, url) => {
     const info = await ks.probe(url);
     return { kind: 'video', platform: platform.id, platformName: platform.name, url, ...info };
   }
-  const info = await ytdlp.probe(url, { cookiesFile: cookiesFile || undefined, cookiesFromBrowser: cookiesFile ? undefined : (settings().cookiesFromBrowser || undefined) });
+  const info = await probeVideoSmart(url, { cookiesFile: cookiesFile || undefined, cookiesFromBrowser: cookiesFile ? undefined : (settings().cookiesFromBrowser || undefined) });
   return { kind: 'video', platform: platform.id, platformName: platform.name, url, cookiesFile: cookiesFile || undefined, ...info };
 });
 ipcMain.handle('enqueue-many', (_e, items) => { items.forEach((it) => enqueue(it)); return items.length; });
@@ -403,7 +736,7 @@ ipcMain.handle('follow-author', async (_e, { url, platform, name }) => {
   const authors = readJson('authors.json', []);
   if (!authors.some((a) => a.url === url)) {
     let entries = [];
-    try { const ch = await ytdlp.probeChannel(url, 60); entries = ch.entries; } catch (_) {}
+    try { const ch = await probeChannelSmart(url, 1000); entries = ch.entries; } catch (_) {}
     authors.unshift({ id: 'a' + Date.now(), url, platform, name: name || url, addedAt: new Date().toISOString(), knownIds: entries.map((e) => e.id), entries });
     writeJson('authors.json', authors);
   }
@@ -413,7 +746,7 @@ ipcMain.handle('refresh-author', async (_e, id) => {
   const authors = readJson('authors.json', []);
   const a = authors.find((x) => x.id === id);
   if (!a) return { fresh: [] };
-  const ch = await ytdlp.probeChannel(a.url, 60);
+  const ch = await probeChannelSmart(a.url, 60);
   const fresh = ch.entries.filter((e) => !a.knownIds.includes(e.id));
   a.entries = ch.entries; a.knownIds = ch.entries.map((e) => e.id); a.lastCheck = new Date().toISOString();
   writeJson('authors.json', authors); pushState();
@@ -454,6 +787,7 @@ function createWindow() {
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, webviewTag: true },
   });
   win.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
+  win.on('closed', () => { win = null; });
 }
 
 app.whenReady().then(() => {
@@ -477,7 +811,7 @@ app.whenReady().then(() => {
         try { fs.unlinkSync(webm); } catch (_) {}
         if (code !== 0 || !fs.existsSync(out)) { grabLog({ kind: 'rec-convert-failed', code }); return; }
         const v = await verifyDownload(out, 25);
-        const libItem = { title: rec.title, platform: 'hongguo', url: rec.pageUrl, file: out, thumbnail: rec.thumbnail || '', downloadedAt: new Date().toISOString(), seriesId: null, suspect: !v.ok, suspectChecked: true, suspectV: 2 };
+        const libItem = { title: rec.title, platform: 'hongguo', url: rec.pageUrl, file: out, thumbnail: rec.thumbnail || '', downloadedAt: new Date().toISOString(), seriesId: null, suspect: !v.ok, suspectChecked: true, suspectV: 3 };
         addLibrary(libItem); addHistory({ ...libItem, ok: true });
         grabLog({ kind: 'rec-done', file: out, verifyOk: v.ok });
         pushState();

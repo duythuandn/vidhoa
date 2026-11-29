@@ -2,6 +2,7 @@
 // Engine yt-dlp: tự tải binary khi thiếu, probe, tải có tiến độ, kéo playlist/kênh
 const fs = require('fs');
 const path = require('path');
+const os = require('os');
 const https = require('https');
 const { spawn } = require('child_process');
 
@@ -108,14 +109,14 @@ function run(args, opts = {}) {
     child.on('close', (code) => {
       if (opts.onSpawn) opts.onSpawn(child);
       if (code === 0 || opts.allowFail) resolve({ out, err, code, child });
-      else reject(new Error(friendlyError(err) || ('yt-dlp lỗi ' + code)));
+      else { const e = new Error(friendlyError(err) || ('yt-dlp lỗi ' + code)); e.rawErr = err; reject(e); }
     });
     if (opts.onSpawn) opts.onSpawn(child);
   });
 }
 
 function friendlyError(err) {
-  if (/Fresh cookies/i.test(err)) return 'Nền tảng này cần cookie khách mới. Vào Cài đặt → mục Cookie khách → chọn Chrome/Edge/Firefox (mở trang đó bằng trình duyệt 1 lần trước), không cần đăng nhập, rồi thử lại.';
+  if (/Fresh cookies/i.test(err)) return 'Nền tảng này chặn cách bóc link trực tiếp. Với Douyin: mở mục Lướt web, mở video trong đó rồi bấm "⬇ Tải video ở trang này" — app bắt luồng qua trình duyệt khách thật nên qua được.';
   if (/Unsupported URL/i.test(err)) return 'Link này yt-dlp không hỗ trợ trực tiếp.';
   if (/HTTP Error 403/i.test(err)) return 'Máy chủ video từ chối (403) — thử lại sau hoặc chọn chất lượng thấp hơn.';
   if (/timed out/i.test(err)) return 'Quá thời gian chờ — kiểm tra mạng rồi thử lại.';
@@ -128,12 +129,33 @@ function friendlyError(err) {
 
 const COMMON = ['--no-warnings', '--no-playlist', '--socket-timeout', '30', '--retries', '3'];
 
+// Nhận diện link YouTube để áp dụng chuỗi tổ hợp thử (cookie → không cookie → client TV/iOS).
+function ytStrategies(url) {
+  return /youtube\.com|youtu\.be/i.test(url || '');
+}
 async function probe(url, extra = {}) {
-  const args = [...COMMON, '--dump-single-json', '--skip-download'];
-  if (extra.cookiesFile) args.push('--cookies', extra.cookiesFile);
-  if (extra.cookiesFromBrowser) args.push('--cookies-from-browser', extra.cookiesFromBrowser);
-  args.push(url);
-  const { out } = await run(args);
+  const build = (useBrowserCookies, extraArgs) => {
+    const a = [...COMMON, '--dump-single-json', '--skip-download'];
+    if (extra.cookiesFile) a.push('--cookies', extra.cookiesFile);
+    else if (useBrowserCookies && extra.cookiesFromBrowser) a.push('--cookies-from-browser', extra.cookiesFromBrowser);
+    if (extraArgs) a.push(...extraArgs);
+    a.push(url);
+    return a;
+  };
+  let out;
+  try { ({ out } = await run(build(true, null))); }
+  catch (e) {
+    // YouTube: thử thêm không cookie, rồi giả lập client TV/iOS (hay qua được chốt chặn bot).
+    // Nền tảng khác: lỗi cookie (macOS chặn Keychain) thì thử lại không cookie là đủ.
+    const combos = ytStrategies(url) && !extra.cookiesFile
+      ? [[false, null], [false, ['--extractor-args', 'youtube:player_client=tv,ios,web_safari']]]
+      : (extra.cookiesFromBrowser && /cookie/i.test(e.rawErr || e.message || '') ? [[false, null]] : []);
+    let lastErr = e; let done = false;
+    for (const [bc, ex] of combos) {
+      try { ({ out } = await run(build(bc, ex))); done = true; break; } catch (e2) { lastErr = e2; }
+    }
+    if (!done) throw lastErr;
+  }
   const d = JSON.parse(out);
   const heights = [...new Set((d.formats || []).map((f) => f.height).filter(Boolean))].sort((a, b) => a - b);
   return {
@@ -166,38 +188,67 @@ async function probeChannel(url, limit = 60) {
 async function download(url, opts) {
   const { outDir, quality = 1080, audioOnly = false, cookiesFile, cookiesFromBrowser, onProgress, registerProc } = opts;
   fs.mkdirSync(outDir, { recursive: true });
-  const fmt = audioOnly ? 'ba/b' : `bv*[height<=${quality}]+ba/b[height<=${quality}]/b`;
+  // Ưu tiên H.264 (avc1) + AAC (mp4a): YouTube hay đẩy AV1/VP9 + Opus cho video nhỏ/dọc —
+  // nhét vào MP4 thì QuickTime/macOS không phát được (đã dính thật 29/11: file AV1+Opus).
+  const fmt = audioOnly ? 'ba/b' : `bv*[height<=${quality}][vcodec^=avc1]+ba[acodec^=mp4a]/b[height<=${quality}][vcodec^=avc1]/bv*[height<=${quality}]+ba/b[height<=${quality}]/b`;
   const ff = await ensureFfmpeg(opts.log);
-  const args = [...COMMON, '-f', fmt, '--ffmpeg-location', ff,
-    // Bắt buộc: CDN Bilibili (Akamai) trả lỗi 567 cho request nguyên file từ ngoài Trung Quốc — tải theo chunk Range thì qua (đã kiểm chứng 28/11/2026, tải + ghép thành công MP4 9,5MB)
-    '--http-chunk-size', '10M',
-    '--merge-output-format', 'mp4', '--embed-thumbnail', '--no-mtime',
-    '-o', path.join(outDir, '%(title).80s [%(id)s].%(ext)s'),
-    '--newline', '--progress-template', 'download:%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(progress.filename)s'];
-  if (audioOnly) args.push('-x', '--audio-format', 'mp3');
-  if (cookiesFile) args.push('--cookies', cookiesFile);
-  if (cookiesFromBrowser) args.push('--cookies-from-browser', cookiesFromBrowser);
-  args.push(url);
   let lastFile = '';
-  await run(args, {
-    onSpawn: (c) => registerProc && registerProc(c),
-    onStdout: (chunk) => {
-      for (const line of chunk.split('\n')) {
-        const m = line.match(/^download:([\d.]+)%\|([^|]*)\|([^|]*)\|(.*)$/);
-        if (m) {
-          lastFile = m[4].trim();
-          if (onProgress) onProgress({ percent: parseFloat(m[1]), speed: m[2].trim(), eta: m[3].trim(), filename: lastFile });
+  // yt-dlp tự ghi đường dẫn file kết quả ra file tạm này (after_move) — nguồn chắc chắn nhất:
+  // bóc từ dòng tiến độ hay trượt khi file đã tồn tại ("has already been downloaded" thì
+  // không có dòng Destination/Merger nào) → job "xong" mà không có file, mất nút Mở thư mục.
+  const printFile = path.join(os.tmpdir(), 'vidhoa-dl-' + process.pid + '-' + Date.now() + '-' + Math.floor(Math.random() * 1e6) + '.txt');
+  const attempt = async (useBrowserCookies, extra) => {
+    lastFile = '';
+    const args = [...COMMON, '-f', fmt, '--ffmpeg-location', ff, '--print-to-file', 'after_move:%(filepath)s', printFile, ...(extra || []),
+      // Bắt buộc: CDN Bilibili (Akamai) trả lỗi 567 cho request nguyên file từ ngoài Trung Quốc — tải theo chunk Range thì qua (đã kiểm chứng 28/11/2026, tải + ghép thành công MP4 9,5MB)
+      '--http-chunk-size', '10M',
+      '--merge-output-format', 'mp4', '--embed-thumbnail', '--no-mtime',
+      '-o', path.join(outDir, '%(title).80s [%(id)s].%(ext)s'),
+      '--newline', '--progress-template', 'download:%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|%(progress.filename)s'];
+    if (audioOnly) args.push('-x', '--audio-format', 'mp3');
+    if (cookiesFile) args.push('--cookies', cookiesFile);
+    if (useBrowserCookies && cookiesFromBrowser) args.push('--cookies-from-browser', cookiesFromBrowser);
+    args.push(url);
+    await run(args, {
+      onSpawn: (c) => registerProc && registerProc(c),
+      onStdout: (chunk) => {
+        for (const line of chunk.split('\n')) {
+          const m = line.match(/^download:([\d.]+)%\|([^|]*)\|([^|]*)\|(.*)$/);
+          if (m) {
+            lastFile = m[4].trim();
+            if (onProgress) onProgress({ percent: parseFloat(m[1]), speed: m[2].trim(), eta: m[3].trim(), filename: lastFile });
+          }
+          const dest = line.match(/\[download\] Destination: (.+)$/);
+          if (dest) lastFile = dest[1].trim();
+          const already = line.match(/\[download\] (.+) has already been downloaded/);
+          if (already) lastFile = already[1].trim();
+          const merged = line.match(/\[Merger\] Merging formats into "(.+)"/);
+          if (merged) lastFile = merged[1].trim();
+          const audio = line.match(/\[ExtractAudio\] Destination: (.+)$/);
+          if (audio) lastFile = audio[1].trim();
         }
-        const dest = line.match(/\[download\] Destination: (.+)$/);
-        if (dest) lastFile = dest[1].trim();
-        const merged = line.match(/\[Merger\] Merging formats into "(.+)"/);
-        if (merged) lastFile = merged[1].trim();
-        const audio = line.match(/\[ExtractAudio\] Destination: (.+)$/);
-        if (audio) lastFile = audio[1].trim();
+      },
+    });
+    try { const pf = fs.readFileSync(printFile, 'utf8').trim().split('\n').pop().trim(); if (pf) lastFile = pf; } catch (_) {}
+    return lastFile;
+  };
+  try {
+    if (ytStrategies(url) && !cookiesFile) {
+      let lastErr = null;
+      const combos = [[true, null], [false, null], [false, ['--extractor-args', 'youtube:player_client=tv,ios,web_safari']]];
+      for (const [bc, extra] of combos) {
+        try { return await attempt(bc, extra); } catch (e) { lastErr = e; }
       }
-    },
-  });
-  return lastFile;
+      throw lastErr;
+    }
+    try { return await attempt(true, null); }
+    catch (e) {
+      // Lỗi đọc cookie trình duyệt (macOS chặn Keychain là hay gặp nhất) không được làm hỏng lần tải:
+      // thử lại ngay không kèm cookie trình duyệt (cookie file riêng của job vẫn giữ).
+      if (cookiesFromBrowser && /cookie/i.test(e.rawErr || e.message || '')) return attempt(false, null);
+      throw e;
+    }
+  } finally { try { fs.unlinkSync(printFile); } catch (_) {} }
 }
 
 module.exports = { setBinDir, ensureYtDlp, ensureFfmpeg, probe, probeChannel, download, ffmpegPath, friendlyError };

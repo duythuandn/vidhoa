@@ -11,6 +11,9 @@
 const crypto = require('node:crypto');
 const zlib = require('node:zlib');
 const fs = require('node:fs');
+const path = require('node:path');
+const os = require('node:os');
+const { execFile } = require('node:child_process');
 
 // ---------- byte helpers ----------
 const u32 = (v) => v >>> 0;
@@ -386,9 +389,8 @@ function anonymousHeaders(p, ticket, headers) {
   headers['x-ss-dp'] = APP_ID;
   headers['lc'] = '101';
   headers['x-reading-request'] = ticket + '-' + Math.abs(crypto.randomBytes(4).readInt32BE(0) & 0x7fffffff);
-  if (p.ttreq) {
-    headers['Cookie'] = 'passport_csrf_token=; passport_csrf_token_default=; store-region=' + p.storeRegion + '; store-region-src=' + p.storeRegionSrc + '; install_id=' + p.installId + '; ttreq=' + p.ttreq;
-  }
+  // KHÔNG gửi Cookie: app thật không mang cookie đăng ký sang request API; bản cũ gửi
+  // ttreq/store-region/install_id khiến mọi phiên VidHoa trông như cùng một phiên cũ.
   return headers;
 }
 
@@ -396,7 +398,12 @@ function anonymousHeaders(p, ticket, headers) {
 const TT_CONSTANT = Buffer.from('4dd4c2e6b83162090e52b3c7a6733ba41cb2462b829ab58a196b39db57177524f49baf7f08e8d68d26a72e37c1a95a2f1f05a51892aef2949732b62a38aadd58', 'hex');
 const TT_PREFIX = Buffer.from('3176c9b6d71579d7e82179c9e7cbde787b54d541bad3b15f2e8fed92293fa25a', 'hex');
 function ttEncrypt(input) {
-  const prefixHash = crypto.createHash('sha512').update(TT_PREFIX).digest();
+  // Hạt giống phong bì PHẢI ngẫu nhiên mới cho mỗi lần đăng ký (bản cũ dùng hằng số
+  // TT_PREFIX cố định cho mọi máy/mọi lần -> máy chủ gom cụm được toàn bộ người dùng
+  // VidHoa thành một dấu vân tay; đây là một trong các nguyên nhân cổng phát trả rỗng,
+  // theo thí nghiệm đối chứng của dự án hongguo-drama).
+  const seed = crypto.randomBytes(32);
+  const prefixHash = crypto.createHash('sha512').update(seed).digest();
   const keyIV = crypto.createHash('sha512').update(Buffer.concat([prefixHash, TT_CONSTANT])).digest();
   const digest = crypto.createHash('sha512').update(input).digest();
   let plain = Buffer.concat([digest, input]);
@@ -404,7 +411,7 @@ function ttEncrypt(input) {
   plain = Buffer.concat([plain, Buffer.alloc(padding, padding)]);
   const c = crypto.createCipheriv('aes-128-cbc', keyIV.subarray(0, 16), keyIV.subarray(16, 32));
   c.setAutoPadding(false);
-  return Buffer.concat([Buffer.from([0x74, 0x63, 0x05, 0x10, 0x00, 0x00]), TT_PREFIX, Buffer.concat([c.update(plain), c.final()])]);
+  return Buffer.concat([Buffer.from([0x74, 0x63, 0x05, 0x10, 0x00, 0x00]), seed, Buffer.concat([c.update(plain), c.final()])]);
 }
 const HEADER_ORDER = ['display_name', 'update_version_code', 'manifest_version_code', 'app_version_minor', 'aid', 'channel', 'package', 'app_version', 'version_code', 'os', 'os_version', 'os_api', 'device_model', 'device_brand', 'device_manufacturer', 'cpu_abi', 'language', 'timezone', 'access', 'region', 'tz_name', 'tz_offset', 'cdid', 'openudid', 'clientudid', 'ipv6_list', 'sim_serial_number', 'oaid', 'oaid_may_support', 'req_id', 'device_platform', 'guest_mode', 'is_system_app', 'sdk_flavor', 'device_id', 'install_id'];
 function orderedStringify(obj, order) {
@@ -414,7 +421,6 @@ function orderedStringify(obj, order) {
   return '{' + keys.map((k) => JSON.stringify(k) + ':' + JSON.stringify(obj[k])).join(',') + '}';
 }
 function buildRegisterBody(p, nowMs) {
-  const oaidObj = { req_id: p.oaid, hw_id_version_code: '0', take_ms: '6', is_track_limited: 'false', query_times: '1', id: p.oaid, time: String(nowMs - 200) };
   const header = {
     display_name: '红果免费短剧', update_version_code: 73932, manifest_version_code: 73932,
     app_version_minor: VERSION_NAME, aid: 8662, channel: DEVICE.channel, package: 'com.phoenix.read',
@@ -423,31 +429,32 @@ function buildRegisterBody(p, nowMs) {
     device_manufacturer: DEVICE.brand, cpu_abi: 'arm64-v8a', language: 'zh', timezone: 8,
     access: 'wifi', region: 'CN', tz_name: 'Asia/Shanghai', tz_offset: 28800,
     cdid: p.cdid, openudid: p.openudid, clientudid: p.clientudid,
-    ipv6_list: [], sim_serial_number: [], oaid: oaidObj, oaid_may_support: true,
+    ipv6_list: [], sim_serial_number: [], oaid_may_support: false,
     req_id: p.reqId, device_platform: 'android', guest_mode: 0, is_system_app: 0,
     sdk_flavor: 'china', device_id: '0', install_id: '0',
+    sdk_version: '3.7.0-rc.34-fanqie-xiaoshuo', sdk_target_version: 33,
+    carrier: 'CHINA MOBILE', mcc_mnc: '46000', rom: DEVICE.build, rom_version: DEVICE.build,
+    pre_installed_channel: DEVICE.channel,
   };
-  const headerJson = orderedStringify(header, HEADER_ORDER).replace('"oaid":' + JSON.stringify(oaidObj), '"oaid":' + orderedStringify(oaidObj, []));
+  const headerJson = orderedStringify(header, HEADER_ORDER);
   const plain = '{"magic_tag":"ss_app_log","header":' + headerJson + ',"_gen_time":' + nowMs + '}';
   return ttEncrypt(zlib.gzipSync(Buffer.from(plain, 'utf8')));
 }
 
 // ---------- HTTP ----------
 let logFn = () => {};
-let profilePath = null;
 let profile = null;
+let dataBaseDir = '';
+// Vòng đời danh tính (theo kiến trúc hongguo-drama, thực chứng 2026): danh tính khách
+// chỉ sống trong BỘ NHỚ của phiên chạy app — mở app là đăng ký mới một lần, dùng chung
+// cho mọi request; KHÔNG ghi đĩa dùng vô hạn, KHÔNG gửi lại cookie của lần đăng ký.
+// Bản cũ ghi đĩa + dùng lại vô thời hạn + gửi cookie ttreq/store-region bị cổng phát
+// gom cờ -> trả rỗng.
 function init(opts) {
-  profilePath = opts.profilePath;
   if (opts.logger) logFn = opts.logger;
-  try {
-    const saved = JSON.parse(fs.readFileSync(profilePath, 'utf8'));
-    if (saved && saved.deviceId && saved.installId) profile = saved;
-  } catch (_) { profile = null; }
+  if (opts.profilePath) dataBaseDir = path.dirname(opts.profilePath);
 }
-function saveProfile() {
-  if (!profilePath || !profile) return;
-  try { fs.writeFileSync(profilePath, JSON.stringify(profile)); } catch (_) {}
-}
+function saveProfile() { /* không còn ghi đĩa — giữ hàm rỗng cho tương thích */ }
 async function httpRaw(method, url, headers, body, timeoutMs) {
   const resp = await fetch(url, { method, headers, body, redirect: 'follow', signal: AbortSignal.timeout(timeoutMs || 30000) });
   const buf = Buffer.from(await resp.arrayBuffer());
@@ -490,33 +497,30 @@ async function registerDevice(p) {
   const iid = String(env.install_id_str != null ? env.install_id_str : (env.install_id != null ? env.install_id : ''));
   if (!did || did === '0' || !iid || iid === '0') throw new Error('Đăng ký thiết bị khách không trả về mã thiết bị');
   p.deviceId = did; p.installId = iid;
-  if (r.cookies.ttreq) p.ttreq = r.cookies.ttreq;
-  if (r.cookies['store-region']) p.storeRegion = r.cookies['store-region'];
-  if (r.cookies['store-region-src']) p.storeRegionSrc = r.cookies['store-region-src'];
   return p;
 }
 async function ensureDevice() {
   if (profile && profile.deviceId) return profile;
   profile = newProfile();
   await registerDevice(profile);
-  saveProfile();
   logFn({ kind: 'hg-api-device', device: profile.deviceId });
   return profile;
 }
-// Máy chủ Hongguo giới hạn mỗi thiết bị khách ẩn danh chỉ lấy được rất ít mô hình
-// phát (từ cuối 10/2026) — gặp phản hồi rỗng thì đăng ký thiết bị khách MỚI rồi thử
-// lại, tối đa 2 lần đổi thiết bị cho mỗi lần lấy dữ liệu.
-async function withRotation(fn) {
-  let lastErr = null;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const p = attempt === 0 ? await ensureDevice() : await (async () => { profile = newProfile(); await registerDevice(profile); saveProfile(); logFn({ kind: 'hg-api-device-rotated', device: profile.deviceId }); return profile; })();
-    try { return await fn(p); } catch (e) {
-      lastErr = e;
-      if (!e.emptyBody) throw e;
-      logFn({ kind: 'hg-api-empty', attempt });
-    }
-  }
-  throw lastErr || new Error('Máy chủ Hongguo không trả dữ liệu cho thiết bị khách');
+let lastRotateAt = 0;
+async function rotateDeviceOnce() {
+  profile = newProfile();
+  await registerDevice(profile);
+  lastRotateAt = Date.now();
+  logFn({ kind: 'hg-api-device-rotated', device: profile.deviceId });
+  return profile;
+}
+// Kỷ luật danh tính mới: một lần lấy dữ liệu dùng ĐÚNG 1 danh tính. "Rỗng là đổi
+// thiết bị ngay" (bản cũ: 1 tập đốt tới 6 đăng ký) bị cộng đồng gọi là "bão đăng ký"
+// khuếch đại kiểm soát rủi ro. Việc quét nhiều route và đổi danh tính tối đa 1 lần
+// (cách >= 30 giây) nằm ở getEpisodeStream.
+async function withIdentity(fn) {
+  const p = await ensureDevice();
+  return fn(p);
 }
 
 // ---------- gọi API chi tiết bộ + mô hình phát ----------
@@ -536,7 +540,7 @@ async function fetchSeriesDetailApi(p, seriesId) {
   let min = Infinity;
   for (const e of list) if (typeof e.vid_index === 'number' && e.vid_index < min) min = e.vid_index;
   const shift = min === 0 ? 1 : 0;
-  const episodes = list.map((e) => ({ n: (e.vid_index || 0) + shift, id: String(e.vid), duration: e.duration || 0 }))
+  const episodes = list.map((e) => ({ n: (e.vid_index || 0) + shift, id: String(e.vid), duration: e.duration || 0, cover: e.episode_cover || e.cover || '' }))
     .filter((e) => e.id && e.n >= 1).sort((a, b) => a.n - b.n);
   logFn({ kind: 'hg-api-detail', series: String(seriesId), eps: episodes.length });
   return { title: vd.series_title || '', episodes };
@@ -631,7 +635,7 @@ async function fetchPlaybackApi(p, episodeId) {
 const detailCache = new Map();
 async function getSeriesEpisodes(seriesId) {
   if (detailCache.has(seriesId)) return detailCache.get(seriesId);
-  const d = await withRotation((p) => fetchSeriesDetailApi(p, seriesId));
+  const d = await withIdentity((p) => fetchSeriesDetailApi(p, seriesId));
   detailCache.set(seriesId, d);
   return d;
 }
@@ -642,22 +646,118 @@ function pickStream(streams) {
   const pref = avc.length ? avc : pool;
   return pref.slice().sort((a, b) => (b.height - a.height) || (b.size - a.size))[0];
 }
+// ---------- kênh SDK (helper hongguo-sdk-playback) ----------
+// Khi cả 7 route API đều bị cổng phát trả rỗng (đợt chặn diện rộng), đường duy nhất
+// còn lấy được mô hình phát là helper SDK: nó chạy lõi vân tay SDK thật, đổi SDI
+// token rồi mới xin phát — chính là kênh cứu của dự án hongguo-drama. Giao thức gọi:
+//   hongguo-sdk-playback --videos <vid,...> --cache <thư mục>
+//   -> stdout JSON { ok:true, models:{ <vid>: <video_model> }, userAgent }
+function sdkHelperCandidates() {
+  const dir = process.platform === 'win32' ? 'win32-x64' : 'darwin-' + process.arch;
+  const bin = process.platform === 'win32' ? 'hongguo-sdk-playback.exe' : 'hongguo-sdk-playback';
+  const out = [];
+  if (process.resourcesPath) out.push(path.join(process.resourcesPath, 'sdk-playback', bin));
+  out.push(path.join(__dirname, '..', '..', '..', 'build', 'sdk-playback', dir, bin));
+  if (dataBaseDir) out.push(path.join(dataBaseDir, 'sdk-playback', bin));
+  return out;
+}
+function sdkHelperPath() {
+  for (const c of sdkHelperCandidates()) { try { if (fs.statSync(c).isFile()) return c; } catch (_) {} }
+  return '';
+}
+async function fetchViaSdk(episodeId) {
+  const exe = sdkHelperPath();
+  if (!exe) { const e = new Error('Chưa có helper SDK trên máy này'); e.sdkUnavailable = true; throw e; }
+  const cacheDir = path.join(dataBaseDir || os.tmpdir(), 'hongguo-sdk-cache');
+  fs.mkdirSync(cacheDir, { recursive: true });
+  const stdout = await new Promise((resolve, reject) => {
+    execFile(exe, ['--videos', String(episodeId), '--cache', cacheDir], { timeout: 150000, maxBuffer: 4 * 1024 * 1024, windowsHide: true }, (err, out, stderr) => {
+      if (err) { const d = String(stderr || err.message || '').replace(/\s+/g, ' ').slice(-200); const e2 = new Error('Helper SDK lỗi: ' + d); e2.sdkFail = true; reject(e2); return; }
+      resolve(String(out || ''));
+    });
+  });
+  let payload = null;
+  try { payload = JSON.parse(stdout); } catch (_) { throw new Error('Helper SDK trả dữ liệu không đọc được'); }
+  if (!payload || payload.ok !== true || !payload.models || !payload.models[String(episodeId)]) throw new Error('Helper SDK không lấy được mô hình phát của tập này');
+  logFn({ kind: 'hg-api-sdk', ep: String(episodeId) });
+  const pb = parsePlaybackModel({ data: { video_model: payload.models[String(episodeId)] } }, String(episodeId));
+  // Helper trả kèm User-Agent của phiên SDK — CDN app kiểm tra đúng UA này khi tải
+  // file (thiếu/sai là HTTP 403), phải truyền theo luồng xuống tận bước tải.
+  pb.ua = typeof payload.userAgent === 'string' ? payload.userAgent : '';
+  return pb;
+}
+const sleepMs = (ms) => new Promise((res) => setTimeout(res, ms));
+let lastStreamAt = 0;
+let lastGoodRoute = '';
+function playbackRoutes(p, episodeId) {
+  const routes = [
+    ['preload', () => fetchPreload(p, episodeId)],
+    ['video_tab', () => fetchVideoTab(p, episodeId)],
+    ['player_b', () => fetchPlaybackV5On(HOST_B, p, episodeId, 377)],
+    ['player_a', () => fetchPlaybackV5On(HOST_A, p, episodeId, 377)],
+    ['model_a', () => fetchVideoModelV5(HOST_A, p, episodeId)],
+    ['model_c', () => fetchVideoModelV5(HOST_C, p, episodeId)],
+    ['legacy', () => fetchPlaybackApi(p, episodeId)],
+  ];
+  if (lastGoodRoute) {
+    const i = routes.findIndex((r) => r[0] === lastGoodRoute);
+    if (i > 0) { const [r] = routes.splice(i, 1); routes.unshift(r); }
+  }
+  return routes;
+}
+// Quét route theo kỷ luật: route rỗng -> chờ 250ms thử lại đúng route đó 1 lần rồi
+// mới sang route kế; lỗi cứng (HTTP 403/429, mã nghiệp vụ) thì DỪNG ngay, không nã
+// tiếp. Trả { pb, route } hoặc ném lỗi rỗng tổng hợp.
+async function scanPlaybackRoutes(p, episodeId) {
+  let lastErr = null;
+  for (const [name, fn] of playbackRoutes(p, episodeId)) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const pb = await fn();
+        lastGoodRoute = name;
+        return { pb, route: name };
+      } catch (e) {
+        lastErr = e;
+        if (!e.emptyBody) throw e;
+        logFn({ kind: 'hg-api-route-empty', route: name, attempt });
+        if (attempt === 0) await sleepMs(250);
+      }
+    }
+  }
+  const err = new Error('Mọi kênh phát đều trả rỗng cho thiết bị khách');
+  err.emptyBody = true;
+  err.cause = lastErr;
+  throw err;
+}
 // Lấy luồng tải của 1 tập: { url, audioUrl, decKey, duration, definition, codec, protected }.
 // decKey có giá trị khi luồng bị mã hoá CENC — main dùng nó để giải mã ngay trong lúc tải.
 async function getEpisodeStream(seriesId, epN) {
   const detail = await getSeriesEpisodes(seriesId);
   const ep = detail.episodes.find((e) => e.n === epN);
   if (!ep) throw new Error('Không thấy tập ' + epN + ' trong dữ liệu app của bộ này');
-  // Kênh phát chính là V5 (multi_video_model, ký medusa); kênh cũ (video_model)
-  // chỉ còn là dự phòng khi V5 rỗng/sập — đúng thứ tự của app Hongguo hiện nay.
-  let pb = null; let route = 'v5'; let v5Err = null;
-  try { pb = await withRotation((p) => fetchPlaybackV5Api(p, ep.id)); }
-  catch (e) { v5Err = e; logFn({ kind: 'hg-api-v5-fail', msg: e.message }); }
-  if (!pb) {
-    route = 'legacy';
-    try { pb = await withRotation((p) => fetchPlaybackApi(p, ep.id)); }
-    catch (e) { throw new Error('Cả hai kênh phát đều không trả dữ liệu (V5: ' + (v5Err ? v5Err.message : '?') + '; cũ: ' + e.message + ')'); }
+  // Nhịp lấy nguồn: cách nhau tối thiểu 1 giây như hàng đợi phát của app thật.
+  const wait = 1000 - (Date.now() - lastStreamAt);
+  if (wait > 0) await sleepMs(wait);
+  lastStreamAt = Date.now();
+  let p = await ensureDevice();
+  let got = null;
+  try { got = await scanPlaybackRoutes(p, ep.id); }
+  catch (e) {
+    if (!e.emptyBody) throw e;
+    // 7 route API rỗng -> kênh SDK (lõi vân tay thật + SDI token), đường cứu đã thực
+    // chứng của hongguo-drama trong các đợt rỗng diện rộng.
+    try { got = { pb: await fetchViaSdk(ep.id), route: 'sdk' }; }
+    catch (sdkErr) {
+      logFn({ kind: 'hg-api-sdk-fail', msg: sdkErr.message });
+      // SDK cũng không qua: chỉ đổi danh tính TỐI ĐA 1 lần, và chỉ khi đã cách lần
+      // đổi trước >= 30 giây — thay cho cơ chế cũ đốt 6 đăng ký cho 1 tập.
+      if (Date.now() - lastRotateAt < 30000) throw new Error('Cả 7 kênh phát đều không trả dữ liệu cho thiết bị khách; kênh SDK: ' + sdkErr.message);
+      logFn({ kind: 'hg-api-rotate-once' });
+      p = await rotateDeviceOnce();
+      got = await scanPlaybackRoutes(p, ep.id).catch((e2) => { throw new Error('Cả 7 kênh phát đều không trả dữ liệu, kể cả sau khi đổi danh tính khách 1 lần (' + e2.message + '); kênh SDK: ' + sdkErr.message); });
+    }
   }
+  const pb = got.pb; const route = got.route;
   logFn({ kind: 'hg-api-playback', route, series: String(seriesId), ep: epN });
   const st = pickStream(pb.streams);
   let decKey = '';
@@ -666,7 +766,7 @@ async function getEpisodeStream(seriesId, epN) {
   }
   if (st.protected && !decKey) throw new Error('Tập này bị mã hoá mà app không suy được khoá giải mã');
   logFn({ kind: 'hg-api-stream', series: String(seriesId), ep: epN, def: st.definition, codec: st.codec, prot: !!st.protected, key: decKey ? 'yes' : 'no' });
-  return { url: st.url, audioUrl: pb.audioUrl || '', decKey, duration: pb.duration || ep.duration || 0, definition: st.definition, codec: st.codec, protected: !!st.protected };
+  return { url: st.url, audioUrl: pb.audioUrl || '', decKey, ua: pb.ua || '', duration: pb.duration || ep.duration || 0, definition: st.definition, codec: st.codec, protected: !!st.protected };
 }
 
 module.exports = { init, getSeriesEpisodes, getEpisodeStream, deriveKey, newMedusaV5Input, assembleMedusaV5 };
@@ -1128,30 +1228,34 @@ function playbackV5Body(episodeId) {
 function playbackUserAgent() {
   return `com.phoenix.read/74332 (Linux; U; Android ${DEVICE.osVersion}; zh_CN; ${DEVICE.model}; Build/${DEVICE.build}; Cronet/TTNetVersion:8d40f833 2026-03-03 QuicVersion:21ac1950 2025-11-18)`;
 }
-function signPlaybackV5(p, nowMillis, gzBody) {
+function signV5WithPairs(pairs, nowMillis, bodyBuf, status) {
   const ts = Math.floor(nowMillis / 1000);
-  const pairs = playbackV5Pairs(p);
   const slot = pairs.findIndex((kv) => kv[0] === '_rticket');
   let query = '';
   let input = null;
   for (let off = 0; off < 1024; off++) {
-    pairs[slot][1] = String(nowMillis + off);
+    if (slot >= 0) pairs[slot][1] = String(nowMillis + off);
     query = encodeQuery(pairs);
-    input = newMedusaV5Input(query, gzBody, ts);
+    input = newMedusaV5Input(query, bodyBuf, ts);
     if (input) break;
   }
   if (!input) throw new Error('playback V5: không rơi vào biến thể medusa tính được');
   const deviceID = queryValue(query, 'device_id');
-  const env = { ...processMedusaEnv(), Device: medusaDeviceOf(query, deviceID) };
+  const env = { ...processMedusaEnv(), Status: status || 377, Device: medusaDeviceOf(query, deviceID) };
   const rnd = { Message: randU32() & 0x7fffffff, Key: randU32() & 0x7fffffff, Packed: randU32() & 0x7fffffff };
   const headers = {
     'x-khronos': String(ts),
     'x-helios': xHelios(ts, randU32()),
     'x-medusa': assembleMedusaV5(input, deviceID, env, rnd),
-    'Content-Type': 'application/json; charset=utf-8',
-    'x-ss-stub': md5raw(gzBody).toString('hex').toUpperCase(),
   };
+  if (bodyBuf && bodyBuf.length) {
+    headers['Content-Type'] = 'application/json; charset=utf-8';
+    headers['x-ss-stub'] = md5raw(bodyBuf).toString('hex').toUpperCase();
+  }
   return { query, headers };
+}
+function signPlaybackV5(p, nowMillis, gzBody, status) {
+  return signV5WithPairs(playbackV5Pairs(p), nowMillis, gzBody, status || 377);
 }
 function parsePlaybackModel(env, episodeId) {
   const data = env.data || {};
@@ -1201,16 +1305,84 @@ function parsePlaybackModel(env, episodeId) {
   if (!usable.length) throw new Error('video_model: không có luồng nào dùng được');
   return { duration: model.video_duration || 0, keyMaterial, streams: usable, audioUrl };
 }
-async function fetchPlaybackV5Api(p, episodeId) {
+// ---------- các route phát (kiến trúc nhiều route của hongguo-drama) ----------
+// Thứ tự quét: preload (snssdk) -> video_tab GET -> player host b -> player host a
+// -> video_model V5 host a -> video_model V5 host c -> legacy cũ. Header đường phát
+// GIỮ GỌN như app thật (UA okhttp, chỉ khronos/helios/medusa/stub) — bản cũ bơm thêm
+// x-ss-dp/lc/x-reading-request/Cookie vào mọi request phát.
+const HOST_A = 'https://api5-normal-sinfonlinea.fqnovel.com';
+const HOST_B = 'https://api5-normal-sinfonlineb.fqnovel.com';
+const HOST_C = 'https://api5-normal-sinfonlinec.fqnovel.com';
+const HOST_SNSSDK = 'https://reading.snssdk.com';
+const PATH_PRELOAD = '/novel/player/multi_video_model/preload/v1';
+const PATH_VIDEO_TAB = '/reading/bookapi/video_tab/multi_video_model/v1/';
+function slimPlaybackHeaders(headers) {
+  return { 'User-Agent': 'okhttp/4.12.0', 'Accept': 'application/json', ...headers };
+}
+async function fetchPlaybackV5On(host, p, episodeId, status) {
   const body = playbackV5Body(episodeId);
-  const { query, headers } = signPlaybackV5(p, Date.now(), body);
-  const full = anonymousHeaders(p, Date.now(), headers);
-  full['User-Agent'] = playbackUserAgent();
-  full['Accept'] = 'application/json; charset=utf-8,application/x-protobuf';
-  full['x-xs-from-web'] = '0';
+  const { query, headers } = signPlaybackV5(p, Date.now(), body, status || 377);
+  const full = slimPlaybackHeaders(headers);
   full['Content-Encoding'] = 'gzip';
-  const r = await httpRaw('POST', API_ORIGIN + PATH_PLAYBACK_V5 + '?' + query, full, body, 30000);
+  const r = await httpRaw('POST', host + PATH_PLAYBACK_V5 + '?' + query, full, body, 30000);
   if (r.status < 200 || r.status >= 300) throw new Error('playback V5: HTTP ' + r.status);
   const env = checkBusiness(r.body, 'playback V5');
+  return parsePlaybackModel(env, String(episodeId));
+}
+async function fetchPreload(p, episodeId) {
+  const json = JSON.stringify({
+    biz_param: { detail_page_version: 0, device_level: 2, disable_digg_stat: false, need_all_video_definition: true, need_mp4_align: false, use_os_player: false, use_server_dns: false, video_platform: 1024 },
+    dr_scene: 'preload',
+    mixed_video_id_map: { '1004': [String(episodeId)] },
+  });
+  const body = zlib.gzipSync(Buffer.from(json, 'utf8'));
+  const { query, headers } = signPlaybackV5(p, Date.now(), body, 312);
+  const full = slimPlaybackHeaders(headers);
+  full['Content-Encoding'] = 'gzip';
+  const r = await httpRaw('POST', HOST_SNSSDK + PATH_PRELOAD + '?' + query, full, body, 30000);
+  if (r.status < 200 || r.status >= 300) throw new Error('preload: HTTP ' + r.status);
+  const env = checkBusiness(r.body, 'preload');
+  return parsePlaybackModel(env, String(episodeId));
+}
+// Hồ sơ đơn tập (video_tab + video_model): máy PGT-AN10 / HONOR, kênh vivo, Android 12,
+// bản app 7.4.3.32 — đúng hồ sơ bề mặt đơn tập của app thật.
+function singleEpPairs(p) {
+  return [
+    ['aid', APP_ID], ['app_name', 'novelread'], ['version_code', '74332'], ['version_name', '7.4.3.32'],
+    ['manifest_version_code', '74332'], ['update_version_code', '74332'],
+    ['channel', 'vivo_8662_64'], ['device_platform', 'android'], ['os', 'android'], ['ssmix', 'a'],
+    ['device_type', 'PGT-AN10'], ['device_brand', 'HONOR'], ['os_version', '12'], ['os_api', '31'],
+    ['language', 'zh'], ['ac', 'wifi'], ['host_abi', 'arm64-v8a'],
+    ['iid', p.installId], ['cdid', p.cdid], ['device_id', p.deviceId], ['_rticket', ''],
+  ];
+}
+async function fetchVideoTab(p, episodeId) {
+  const pairs = [
+    ['video_id', String(episodeId)], ['video_id_type', '0'], ['device_level', '1'],
+    ['need_all_video_definition', '1'], ['video_platform', '1024'], ['source', '0'], ['from_video_id', ''],
+    ...singleEpPairs(p),
+  ];
+  const { query, headers } = signV5WithPairs(pairs, Date.now(), Buffer.alloc(0), 377);
+  const r = await httpRaw('GET', HOST_B + PATH_VIDEO_TAB + '?' + query, slimPlaybackHeaders(headers), null, 30000);
+  if (r.status < 200 || r.status >= 300) throw new Error('video_tab: HTTP ' + r.status);
+  const env = checkBusiness(r.body, 'video_tab');
+  const data = env.data || {};
+  const tab = data.video_model_data && data.video_model_data[String(episodeId)];
+  if (!tab || !tab.video_model) throw new Error('video_tab: không thấy mô hình phát trong phản hồi');
+  return parsePlaybackModel({ data: { video_model: tab.video_model } }, String(episodeId));
+}
+async function fetchVideoModelV5(host, p, episodeId) {
+  const json = JSON.stringify({
+    biz_param: { detail_page_version: 0, device_level: 3, disable_digg_stat: false, need_all_video_definition: true, need_mp4_align: false, source: 9, use_os_player: false, use_server_dns: false, video_platform: 3 },
+    content_type: 1,
+    video_id: String(episodeId),
+  });
+  const body = zlib.gzipSync(Buffer.from(json, 'utf8'));
+  const { query, headers } = signV5WithPairs(singleEpPairs(p), Date.now(), body, 377);
+  const full = slimPlaybackHeaders(headers);
+  full['Content-Encoding'] = 'gzip';
+  const r = await httpRaw('POST', host + PATH_PLAYBACK + '?' + query, full, body, 30000);
+  if (r.status < 200 || r.status >= 300) throw new Error('video_model V5: HTTP ' + r.status);
+  const env = checkBusiness(r.body, 'video_model V5');
   return parsePlaybackModel(env, String(episodeId));
 }

@@ -5,10 +5,11 @@ let S = { queue: [], library: [], authors: [], history: [], settings: {} };
 let currentSeries = null; // {platform, platformName, url, channelTitle, entries, uploader}
 let probeQuality = 1080;
 
-function toast(msg, ms = 3400) { const t = $('#toast'); t.textContent = msg; t.classList.remove('hidden'); clearTimeout(t._h); t._h = setTimeout(() => t.classList.add('hidden'), ms); }
+function toast(msg, ms = 3400) { const t = $('#toast'); t.textContent = String(msg || '').replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/, ''); t.classList.remove('hidden'); clearTimeout(t._h); t._h = setTimeout(() => t.classList.add('hidden'), ms); }
 function esc(s) { return String(s || '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+function httpsImg(u) { u = String(u || ''); if (u.startsWith('//')) return 'https:' + u; return u.replace(/^http:\/\//i, 'https://'); }
 function fmtDur(sec) { if (!sec) return ''; sec = Math.round(sec); const m = Math.floor(sec / 60), s = sec % 60; return m + ':' + String(s).padStart(2, '0'); }
-function platName(id) { return ({ douyin: 'Douyin', bilibili: 'Bilibili', xiaohongshu: 'Xiaohongshu', kuaishou: 'Kuaishou', weibo: 'Weibo', tiktok: 'TikTok', youtube: 'YouTube', acfun: 'AcFun', qq: 'Tencent Video', iqiyi: 'iQIYI', mgtv: 'MGTV', youku: 'Youku', hongguo: 'Hongguo', facebook: 'Facebook' })[id] || id; }
+function platName(id) { return ({ douyin: 'Douyin', bilibili: 'Bilibili', xiaohongshu: 'Xiaohongshu', kuaishou: 'Kuaishou', weibo: 'Weibo', tiktok: 'TikTok', youtube: 'YouTube', acfun: 'AcFun', qq: 'Tencent Video', iqiyi: 'iQIYI', mgtv: 'MGTV', youku: 'Youku', hongguo: 'Hongguo', xifan: 'Tây Phạn', hema: 'Hà Mã', facebook: 'Facebook' })[id] || id; }
 
 // ---------- Điều hướng ----------
 $$('.nav-item').forEach((b) => b.addEventListener('click', () => {
@@ -56,7 +57,18 @@ async function doProbe() {
     if (r.kind === 'channel') openSeries(r);
     else renderProbeVideo(r);
   } catch (e) {
-    $('#probe-result').innerHTML = '<p class="empty status-err">' + esc(e.message) + '</p>';
+    // Douyin: yt-dlp bị chặn ở dấu vân tay request (dù có cookie) — đường sống là mở video
+    // trong Lướt web (Chromium khách thật) rồi bắt luồng. Tự chuyển qua đó, khỏi bắt người dùng tự tìm.
+    const dyM = /douyin\.com/i.test(text) ? (/[?&](?:modal_id|aweme_id)=(\d+)/.exec(text) || /douyin\.com\/video\/(\d+)/.exec(text)) : null;
+    if (dyM) {
+      $('#probe-result').innerHTML = '';
+      showView('browser');
+      bwOpen('https://www.douyin.com/video/' + dyM[1]);
+      toast('Douyin chặn đường bóc link trực tiếp — đã mở video trong Lướt web. Chờ video chạy rồi bấm "⬇ Tải video ở trang này" (app tự thử bắt luồng sau vài giây).', 8000);
+      setTimeout(() => { const b = $('#bw-grab'); if (b && !b.disabled && $('#view-browser').classList.contains('active')) b.click(); }, 9000);
+      return;
+    }
+    $('#probe-result').innerHTML = '<p class="empty status-err">' + esc(String(e.message || '').replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/, '')) + '</p>';
   } finally { btn.disabled = false; btn.textContent = '↓ Kéo về'; }
 }
 
@@ -75,7 +87,7 @@ async function handleHongguoLink(url) {
     if (ep) epTitle = ep.title;
   } catch (_) {}
   $('#probe-result').innerHTML =
-    '<div class="probe-card">' + (cover ? '<img src="' + esc(cover) + '" alt="">' : '<div class="lib-ph">▶</div>') +
+    '<div class="probe-card"><button class="pv-close" title="Bỏ thẻ này">✕</button>' + (cover ? '<img src="' + esc(cover) + '" alt="">' : '<div class="lib-ph">▶</div>') +
     '<div><div class="t">' + esc(title) + ' — ' + esc(epTitle) + '</div>' +
     '<div class="muted">Hongguo · tải bằng phiên khách, file qua cổng kiểm chứng hình ảnh</div>' +
     '<div class="quality-row"><button class="btn-primary" id="hg-link-dl">↓ Tải tập này</button></div></div></div>';
@@ -99,26 +111,44 @@ function qualityButtons(heights) {
 function renderProbeVideo(r) {
   probeQuality = S.settings.quality || 1080;
   $('#probe-result').innerHTML =
-    '<div class="probe-card">' +
+    '<div class="probe-card"><button class="pv-close" title="Bỏ thẻ này">✕</button>' +
     (r.thumbnail ? '<img src="' + esc(r.thumbnail) + '" alt="">' : '<img alt="">') +
     '<div><div class="t">' + esc(r.title) + '</div>' +
     '<div class="muted">' + esc(r.uploader || '') + (r.duration ? ' · ' + fmtDur(r.duration) : '') + ' · <span class="plat">' + esc(r.platformName) + '</span></div>' +
     '<div class="quality-row"><span class="muted">Chất lượng:</span>' + qualityButtons(r.heights) +
     '<button class="btn-primary" id="pv-download">↓ Tải ngay</button>' +
-    '<button class="btn-quiet" id="pv-mp3">Chỉ lấy MP3</button></div></div></div>';
+    '<button class="btn-quiet" id="pv-mp3">Chỉ lấy MP3</button>' +
+    (r.platform === 'bilibili' && r.uploaderId ? '<button class="btn-quiet" id="pv-channel">Xem tất cả video của kênh này</button>' : '') +
+    '</div>' +
+    (r.pages && r.pages.length > 1 ? '<div class="muted" style="margin-top:6px">Video này gồm ' + r.pages.length + ' phần — “Tải ngay” tải phần 1, bấm nút kênh để xem và tải từng phần.</div>' : '') +
+    '</div></div>';
   $$('#probe-result .quality-row button[data-h]').forEach((b) => b.addEventListener('click', () => { probeQuality = +b.dataset.h; $$('#probe-result .quality-row button[data-h]').forEach((x) => x.classList.toggle('sel', x === b)); }));
   $('#pv-download').addEventListener('click', () => { enqueueVideo(r, false); toast('Đã thêm vào hàng đợi tải'); showView('queue'); });
   $('#pv-mp3').addEventListener('click', () => { enqueueVideo(r, true); toast('Đã thêm vào hàng đợi (MP3)'); showView('queue'); });
+  const chBtn = $('#pv-channel');
+  if (chBtn) chBtn.addEventListener('click', async () => {
+    chBtn.disabled = true; chBtn.textContent = 'Đang mở kênh…';
+    try { const ch = await window.api.probeLink('https://space.bilibili.com/' + r.uploaderId + '/video'); if (ch.kind === 'channel') openSeries(ch); else toast('Không mở được kênh này'); }
+    catch (e) { toast(e.message); }
+    finally { chBtn.disabled = false; chBtn.textContent = 'Xem tất cả video của kênh này'; }
+  });
+  const pr = $('#probe-result');
+  if (pr) pr.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
+// Nút ✕ trên thẻ kết quả kéo link: bấm là dọn thẻ khỏi Trang chủ.
+document.addEventListener('click', (ev) => { if (ev.target.classList && ev.target.classList.contains('pv-close')) $('#probe-result').innerHTML = ''; });
 
 function enqueueVideo(r, audioOnly) {
-  window.api.enqueue({ url: r.webpageUrl || r.url, platform: r.platform, title: r.title, thumbnail: r.thumbnail, quality: probeQuality, audioOnly: !!audioOnly, directUrl: r.directUrl || undefined, cookiesFile: r.cookiesFile || undefined, id: r.platform + '-' + (r.id || Date.now()) });
+  const key = r.directUrl || r.webpageUrl || r.url;
+  if (key && S.queue.some((j) => (j.directUrl || j.url) === key && (j.status === 'queued' || j.status === 'downloading'))) { toast('Video này đang có trong hàng đợi tải rồi'); return; }
+  window.api.enqueue({ url: r.webpageUrl || r.url, platform: r.platform, title: r.title, thumbnail: r.thumbnail, quality: probeQuality, audioOnly: !!audioOnly, directUrl: r.directUrl || undefined, altUrls: r.altUrls || undefined, audioUrl: r.audioUrl || undefined, cookiesFile: r.cookiesFile || undefined, id: r.platform + '-' + (r.id || Date.now()) });
 }
 
 // ---------- Chi tiết bộ / kênh ----------
 function openSeries(r) {
   currentSeries = r;
   showView('series');
+  $('#series-grid').className = 'episode-grid';
   document.querySelector('.series-foot').style.display = '';
   const downloaded = new Set(S.library.filter((x) => x.seriesId === r.url).map((x) => x.url));
   $('#series-head').innerHTML =
@@ -127,22 +157,28 @@ function openSeries(r) {
     '<div class="muted" style="margin:6px 0">' + esc(r.platformName) + ' · ' + r.entries.length + ' video · Không cần đăng nhập' + (r.note ? '<br>' + esc(r.note) : '') + '</div>' +
     '<div class="quality-row"><button class="btn-primary" id="s-all">↓ Tải tất cả ' + r.entries.length + ' tập</button>' +
     '<button class="btn-quiet" id="s-follow">＋ Theo dõi tác giả này</button></div></div></div>';
-  $('#series-list-title').textContent = 'Danh sách tập (' + r.entries.length + ')';
+  $('#series-list-title').innerHTML = 'Danh sách tập (' + r.entries.length + ') <span class="ep-legend"><i class="dot fast"></i>tải nhanh<i class="dot hard"></i>cần Hội viên</span>';
   $('#series-grid').innerHTML = r.entries.map((e, i) => {
     const done = downloaded.has(e.url);
-    return '<div class="ep-card">' + (e.thumbnail ? '<img src="' + esc(e.thumbnail) + '" alt="">' : '<img alt="">') +
-      (done ? '<span class="done-tag">✓ Đã tải</span>' : '<input type="checkbox" data-i="' + i + '">') +
-      (e.vip ? '<span class="vip-tag">Hội viên</span>' : '') +
-      '<div class="ep-body"><span class="ep-title">' + esc(e.title) + '</span><span class="ep-dur">' + fmtDur(e.duration) + '</span></div></div>';
+    return '<div class="ep-card' + (done ? ' done' : '') + '" title="' + esc(e.title) + (e.duration ? ' · ' + fmtDur(e.duration) : '') + (done ? ' · Đã tải' : '') + (e.vip ? ' · Tập Hội viên: không đăng nhập chỉ tải được 6 phút xem thử' : '') + '"><span class="ep-num">' + (i + 1) + '</span>' +
+      (done ? '' : '<input type="checkbox" data-i="' + i + '">') +
+      (e.vip ? '<span class="mini-tag">VIP</span>' : '') + '<i class="ep-ind ' + (e.vip ? 'hard' : 'fast') + '"></i></div>';
   }).join('');
   const updateSel = () => { $('#series-selected').textContent = 'Đã chọn ' + $$('#series-grid input[type=checkbox]:checked').length + ' tập'; };
   $$('#series-grid input[type=checkbox]').forEach((c) => c.addEventListener('change', updateSel));
+  $$('#series-grid .ep-card').forEach((card) => card.addEventListener('click', (ev) => {
+    if (ev.target.tagName === 'INPUT') return;
+    const cb = card.querySelector('input[type=checkbox]');
+    if (cb) { cb.checked = !cb.checked; updateSel(); }
+  }));
   updateSel();
-  $('#s-all').addEventListener('click', () => { enqueueEntries(r.entries); });
+  const warnVip = (list) => { const n = list.filter((e) => e.vip).length; if (n) toast('⚠ Có ' + n + ' tập Hội viên: không đăng nhập chỉ tải được 6 phút xem thử mỗi tập, không phải trọn tập', 6000); };
+  $('#s-all').addEventListener('click', () => { warnVip(r.entries); enqueueEntries(r.entries); });
   $('#s-follow').addEventListener('click', async () => { await window.api.followAuthor({ url: r.url, platform: r.platform, name: r.channelTitle }); toast('Đã theo dõi — vào mục Tác giả để kiểm tra video mới'); });
   $('#series-download-selected').onclick = () => {
     const picked = $$('#series-grid input[type=checkbox]:checked').map((c) => r.entries[+c.dataset.i]);
     if (!picked.length) return toast('Chưa chọn tập nào');
+    warnVip(picked);
     enqueueEntries(picked);
   };
 }
@@ -429,6 +465,13 @@ $('#bw-grab').addEventListener('click', async () => {
       } catch (_) {}
     }
     if (pageHost.includes('hongguoduanju')) srcs = srcs.filter((u) => !/\/video\/public\//i.test(u)); // bỏ bản xem thử 10 giây
+    // Douyin phát hình/tiếng rời: ghép cặp media-video (chính) + media-audio (tiếng) —
+    // chọn nhầm tiếng làm luồng chính là ra file chỉ có tiếng, không hình.
+    if (pageHost.includes('douyin')) {
+      const vi = srcs.findIndex((u) => /\/media-video-/.test(u));
+      const ai = srcs.findIndex((u) => /\/media-audio-/.test(u));
+      if (vi >= 0 && ai >= 0 && !grabbedAudio) { grabbedAudio = srcs[ai]; const v = srcs[vi]; srcs = [v, ...srcs.filter((_u, i) => i !== vi && i !== ai)]; }
+    }
     if (srcs.length) {
       const host = (() => { try { return new URL(bwUrl).hostname; } catch (_) { return ''; } })();
       const isHg = host.includes('hongguoduanju');
@@ -441,6 +484,7 @@ $('#bw-grab').addEventListener('click', async () => {
         '<button class="btn-quiet" id="bg-close2">Đóng</button></div></div></div>';
       $('#bg-download2').addEventListener('click', () => {
         if (S.library.some((x) => x.directUrl && x.directUrl === srcs[0])) { toast('Video này đã có trong thư viện rồi'); $('#browse-result').innerHTML = ''; return; }
+        if (S.queue.some((j) => j.directUrl && j.directUrl === srcs[0] && (j.status === 'queued' || j.status === 'downloading'))) { toast('Video này đang có trong hàng đợi tải rồi'); $('#browse-result').innerHTML = ''; return; }
         window.api.enqueue({ url: bwUrl, platform: plat, title, thumbnail: cap.image || '', directUrl: srcs[0], altUrls: srcs.slice(1, 4), audioUrl: grabbedAudio || undefined, minDur: isHg ? 25 : 0, id: plat + '-web' + Date.now() });
         toast('Đã thêm vào hàng đợi tải'); $('#browse-result').innerHTML = ''; showView('queue');
       });
@@ -452,21 +496,115 @@ $('#bw-grab').addEventListener('click', async () => {
 });
 
 // ---------- Khởi động ----------
-window.api.onState((s) => { S = s; render(); });
+window.api.onState((s) => { S = s; render(); trackDonate(); });
+
+// --- Nhắc ủng hộ: hiện sau khi người dùng tải thành công một số video ---
+const DONATE_URL = 'https://donate.stripe.com/eVqeVe2bs2I12zy0fSgA800';
+const _donateCounted = new Set();
+let _donateSeeded = false;
+let _donateOpen = false;
+function trackDonate() {
+  const st = S.settings || (S.settings = {});
+  const done = (S.queue || []).filter((j) => j.status === 'done' && j.id);
+  if (!_donateSeeded) { done.forEach((j) => _donateCounted.add(j.id)); _donateSeeded = true; return; }
+  let grew = false;
+  done.forEach((j) => { if (!_donateCounted.has(j.id)) { _donateCounted.add(j.id); st.donateCount = (st.donateCount || 0) + 1; grew = true; } });
+  if (!grew) return;
+  window.api.saveSettings(st).catch(() => {});
+  if (st.donateNever || _donateOpen) return;
+  const c = st.donateCount || 0;
+  if (c >= (st.donateNextAt || 5)) {
+    _donateOpen = true;
+    $('#donate-count').textContent = c;
+    $('#donate-never').checked = false;
+    $('#donate-modal').classList.remove('hidden');
+  }
+}
+function closeDonateModal(gap) {
+  const st = S.settings || {};
+  if ($('#donate-never').checked) st.donateNever = true;
+  st.donateNextAt = (st.donateCount || 0) + gap;
+  window.api.saveSettings(st).catch(() => {});
+  $('#donate-modal').classList.add('hidden');
+  _donateOpen = false;
+}
+$('#donate-go').addEventListener('click', () => { window.api.openExternal(DONATE_URL); closeDonateModal(30); });
+$('#donate-later').addEventListener('click', () => closeDonateModal(15));
+$('#donate-x').addEventListener('click', () => closeDonateModal(15));
 window.api.getState().then((s) => { S = s; fillSettings(); render(); window.api.ensureEngine().catch(() => {}); });
 loadCatalog(true);
 loadPopular(true);
 
-// ---------- Nguồn tải (Trang chủ) ----------
+// ---------- Nguồn tải (Trang chủ) — menu thả xuống ----------
+const _ddBtn = $('#src-dd-btn'); const _ddMenu = $('#src-menu'); const _ddWrap = $('#src-grid');
+if (_ddBtn && _ddMenu) {
+  const closeDd = () => { _ddMenu.classList.add('hidden'); if (_ddWrap) _ddWrap.classList.remove('open'); };
+  _ddBtn.addEventListener('click', (e) => { e.stopPropagation(); const open = _ddMenu.classList.toggle('hidden') === false; if (_ddWrap) _ddWrap.classList.toggle('open', open); });
+  document.addEventListener('click', (e) => { if (!_ddMenu.classList.contains('hidden') && !e.target.closest('.src-dd')) closeDd(); });
+  $$('#src-menu .src-item').forEach((b) => b.addEventListener('click', () => {
+    const n = $('#src-dd-name'); if (n && b.dataset.name) n.textContent = b.dataset.name;
+    $$('#src-menu .src-item').forEach((x) => x.classList.toggle('cur', x === b));
+    closeDd();
+  }));
+}
 $$('#src-grid .src-card').forEach((c) => c.addEventListener('click', () => {
   const v = c.dataset.src;
-  if (v === 'catalog') { const el = $('#cat-tabs'); if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' }); return; }
+  if (v === 'catalog') { const el = $('#cat-section'); if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' }); return; }
   if (v === 'hgcat') { const el = $('#hg-section'); if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' }); return; }
+  if (v === 'xfcat') { const el = $('#xf-section'); if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' }); return; }
+  if (v === 'hmcat') { const el = $('#hm-section'); if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' }); return; }
   if (v === 'paste') { const inp = $('#paste-input'); inp.focus(); inp.scrollIntoView({ behavior: 'smooth', block: 'center' }); return; }
   if (v === 'xhs-blocked') { toast('Xiaohongshu hiện chặn khách hoàn toàn (bắt đăng nhập ngay từ máy chủ) — VidHoa bỏ qua nguồn này'); return; }
   if (v.startsWith('web:')) { bwOpen(v.slice(4)); showView('browser'); }
 }));
 $('#history-clear').addEventListener('click', async () => { await window.api.clearHistory(); toast('Đã xoá toàn bộ lịch sử'); });
+
+// ---------- Tìm kiếm chung: Hồng Quả + Bilibili ----------
+function fmtPlay(n) { n = +n || 0; if (n >= 10000) return (n / 10000).toFixed(1).replace(/\.0$/, '') + ' vạn'; return String(n); }
+async function doGlobalSearch() {
+  const q = $('#gq').value.trim();
+  if (!q) { toast('Nhập tên phim để tìm'); return; }
+  $('#search-results').classList.remove('hidden');
+  $('#home-browse').classList.add('hidden');
+  $('#sr-hg').innerHTML = '<p class="empty">Đang tìm trên Hồng Quả…</p>';
+  $('#sr-xf').innerHTML = '<p class="empty">Đang tìm trên Tây Phạn…</p>';
+  $('#sr-bb-h').style.display = 'none'; $('#sr-bb').innerHTML = '';
+  $('#sr-bv').innerHTML = '<p class="empty">Đang tìm trên Bilibili…</p>';
+  window.api.hongguoSearch(q, 1).then((r) => {
+    const items = r.items || [];
+    $('#sr-hg').innerHTML = items.length ? items.map(hgCardHtml).join('') : '<p class="empty">Không thấy trên Hồng Quả.</p>';
+    $$('#sr-hg [data-hg]').forEach((c) => c.addEventListener('click', () => openHgSeries(c.dataset.hg)));
+  }).catch((e) => { $('#sr-hg').innerHTML = '<p class="empty status-err">Hồng Quả lỗi: ' + esc(e.message) + '</p>'; });
+  window.api.xifanSearch(q, 1).then((r) => {
+    const items = r.items || [];
+    $('#sr-xf').innerHTML = items.length ? items.map(xfCardHtml).join('') : '<p class="empty">Không thấy trên Tây Phạn.</p>';
+    $$('#sr-xf [data-xf]').forEach((c) => c.addEventListener('click', () => { const [src, id] = c.dataset.xf.split(':'); openXfSeries(src, id); }));
+  }).catch((e) => { $('#sr-xf').innerHTML = '<p class="empty status-err">Tây Phạn lỗi: ' + esc(e.message) + '</p>'; });
+  window.api.biliSearch(q).then((r) => {
+    if ((r.bangumi || []).length) {
+      $('#sr-bb-h').style.display = '';
+      $('#sr-bb').innerHTML = r.bangumi.map((it) => '<div class="poster-card" data-season="' + it.seasonId + '"><img src="' + esc(httpsImg(it.cover)) + '" alt="" loading="lazy"><div class="p-title">' + esc(it.title) + '</div><div class="p-meta">' + (it.eps ? it.eps + ' tập' : esc(it.indexShow || 'Phim bộ')) + (it.score ? ' · ★ ' + esc(it.score) : '') + '</div></div>').join('');
+      $$('#sr-bb [data-season]').forEach((c) => c.addEventListener('click', () => openSeason(+c.dataset.season)));
+    }
+    const vids = r.videos || [];
+    $('#sr-bv').innerHTML = vids.length ? vids.map((v) => '<div class="poster-card" data-bvid="' + esc(v.bvid) + '"><img src="' + esc(httpsImg(v.cover)) + '" alt="" loading="lazy"><div class="p-title">' + esc(v.title) + '</div><div class="p-meta">' + esc(v.author) + (v.duration ? ' · ' + esc(v.duration) : '') + (v.play ? ' · ▶ ' + fmtPlay(v.play) : '') + '</div></div>').join('') : '<p class="empty">' + (r.videosError ? 'Bilibili lỗi: ' + esc(r.videosError) : 'Không thấy video trên Bilibili.') + '</p>';
+    $$('#sr-bv [data-bvid]').forEach((c, idx) => c.addEventListener('click', async () => {
+      // Bấm vào là tự mở thẳng trang kênh đầy đủ tập như Hồng Quả — không qua bước trung gian.
+      const v = vids[idx];
+      toast('Đang mở kênh…');
+      try {
+        if (v && v.mid) { const ch = await window.api.probeLink('https://space.bilibili.com/' + v.mid + '/video'); if (ch.kind === 'channel') { openSeries(ch); return; } }
+        const r2 = await window.api.probeLink('https://www.bilibili.com/video/' + c.dataset.bvid); if (r2.kind === 'channel') openSeries(r2); else renderProbeVideo(r2);
+      } catch (e) { toast(e.message); }
+    }));
+  }).catch((e) => { $('#sr-bv').innerHTML = '<p class="empty status-err">Bilibili lỗi: ' + esc(e.message) + '</p>'; });
+}
+$('#gq-btn').addEventListener('click', doGlobalSearch);
+$('#gq').addEventListener('keydown', (e) => { if (e.key === 'Enter') doGlobalSearch(); });
+$('#search-clear').addEventListener('click', () => {
+  $('#search-results').classList.add('hidden');
+  $('#home-browse').classList.remove('hidden');
+});
 
 // ---------- Tự gạt bỏ hộp bắt đăng nhập (Xiaohongshu / Douyin hay dựng tường đăng nhập khi bấm vào xem) ----------
 // Nguyên tắc: KHÔNG đăng nhập gì cả — app tự đóng/ẩn hộp đăng nhập mỗi khi nó hiện, để lướt tiếp như khách.
@@ -497,14 +635,54 @@ wv.addEventListener('dom-ready', armNoLogin);
 wv.addEventListener('did-finish-load', armNoLogin);
 
 // ---------- Kho phim ngắn Hongguo (dữ liệu từ chính trang web Hongguo, không cần đăng nhập) ----------
-async function loadHongguo() {
+const hgCat = { mode: 'cat:real-drama', query: '', page: 0, totalPages: 1, loading: false };
+function hgCardHtml(it) {
+  const meta = [];
+  if (it.rank) meta.push('#' + it.rank);
+  if (it.heat) meta.push(esc(it.heat));
+  if (it.episodeCount) meta.push(it.episodeCount + ' tập');
+  if (it.score) meta.push('★ ' + esc(it.score));
+  if (it.rightText) meta.push(esc(it.rightText));
+  return '<div class="poster-card" data-hg="' + esc(it.id) + '"><img src="' + esc(httpsImg(it.cover)) + '" alt="" loading="lazy"><div class="p-title">' + esc(it.title) + '</div><div class="p-meta">' + (meta.join(' · ') || 'Phim ngắn · Hongguo') + '</div></div>';
+}
+async function hgLoadPage(reset) {
+  if (hgCat.loading) return;
+  hgCat.loading = true;
+  const grid = $('#hg-grid'); const more = $('#hg-more');
   try {
-    const list = await window.api.hongguoList();
-    $('#hg-grid').innerHTML = list.length ? list.map((it) =>
-      '<div class="poster-card" data-hg="' + esc(it.id) + '"><img src="' + esc(httpsImg(it.cover)) + '" alt=""><div class="p-title">' + esc(it.title) + '</div><div class="p-meta">Phim ngắn · Hongguo</div></div>').join('')
-      : '<p class="empty">Chưa lấy được danh sách Hongguo.</p>';
-    $$('#hg-grid [data-hg]').forEach((c) => c.addEventListener('click', () => openHgSeries(c.dataset.hg)));
-  } catch (e) { $('#hg-grid').innerHTML = '<p class="empty status-err">Không tải được Hongguo: ' + esc(e.message) + '</p>'; }
+    if (reset) { hgCat.page = 0; grid.innerHTML = '<p class="empty">Đang tải…</p>'; }
+    const next = hgCat.page + 1;
+    let r;
+    if (hgCat.mode === 'search') r = await window.api.hongguoSearch(hgCat.query, next);
+    else { const [kind, slug] = hgCat.mode.split(':'); r = await window.api.hongguoCatalog(kind, slug, next); }
+    hgCat.page = r.page; hgCat.totalPages = r.totalPages || 1;
+    const html = (r.items || []).map(hgCardHtml).join('');
+    if (reset) grid.innerHTML = html || '<p class="empty">Chưa có dữ liệu ở mục này.</p>';
+    else grid.insertAdjacentHTML('beforeend', html);
+    $$('#hg-grid [data-hg]').forEach((c) => { if (!c.dataset.bound) { c.dataset.bound = '1'; c.addEventListener('click', () => openHgSeries(c.dataset.hg)); } });
+    more.style.display = hgCat.page < hgCat.totalPages ? '' : 'none';
+  } catch (e) {
+    if (reset) grid.innerHTML = '<p class="empty status-err">Không tải được Hongguo: ' + esc(e.message) + '</p>';
+    else toast('Không tải thêm được: ' + e.message);
+    more.style.display = 'none';
+  } finally { hgCat.loading = false; }
+}
+function loadHongguo() {
+  $$('#hg-tabs [data-hgtab]').forEach((b) => b.addEventListener('click', () => {
+    $$('#hg-tabs [data-hgtab]').forEach((x) => x.classList.toggle('sel', x === b));
+    hgCat.mode = b.dataset.hgtab; hgCat.query = ''; const q = $('#hg-q'); if (q) q.value = '';
+    hgLoadPage(true);
+  }));
+  const moreBtn = $('#hg-more'); if (moreBtn) moreBtn.addEventListener('click', () => hgLoadPage(false));
+  const doSearch = () => {
+    const q = $('#hg-q').value.trim();
+    if (!q) { toast('Nhập tên phim (tiếng Trung) để tìm'); return; }
+    $$('#hg-tabs [data-hgtab]').forEach((x) => x.classList.remove('sel'));
+    hgCat.mode = 'search'; hgCat.query = q; hgLoadPage(true);
+  };
+  const sb = $('#hg-search-btn'); if (sb) sb.addEventListener('click', doSearch);
+  const qi = $('#hg-q'); if (qi) qi.addEventListener('keydown', (e) => { if (e.key === 'Enter') doSearch(); });
+  hgLoadPage(true);
 }
 const hgSleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let hgCurrent = null;
@@ -512,35 +690,219 @@ async function openHgSeries(id) {
   showView('series');
   $('#series-head').innerHTML = '<p class="empty">Đang mở bộ phim…</p>'; $('#series-grid').innerHTML = '';
   $('#series-list-title').textContent = 'Danh sách tập';
-  document.querySelector('.series-foot').style.display = 'none';
+  document.querySelector('.series-foot').style.display = '';
   try {
     const d = await window.api.hongguoSeries(id); hgCurrent = d;
+    const openCount = d.episodes.filter((e) => !e.viaApi).length;
     $('#series-head').innerHTML =
       '<div class="series-head">' + (d.cover ? '<img src="' + esc(httpsImg(d.cover)) + '" alt="">' : '') +
       '<div><div class="s-title">' + esc(d.title) + '</div>' +
-      '<div class="muted" style="margin:6px 0">Hongguo · Tổng ' + d.total + ' tập · ' + d.episodes.length + ' tập đầu mở miễn phí cho khách' +
+      '<div class="muted" style="margin:6px 0">Hongguo · ' + d.episodes.length + ' tập · Không cần đăng nhập' +
       (d.desc ? '<br><span style="display:inline-block;max-width:640px">' + esc(d.desc.slice(0, 160)) + '…</span>' : '') + '</div>' +
-      '<div class="quality-row"><button class="btn-primary" id="hg-all">↓ Tải ' + d.episodes.length + ' tập mở</button></div>' +
-      (d.protected
-        ? '<div class="muted" style="margin-top:6px">Bộ này Hongguo bật <b>mã hoá chống tải</b> trên web — nhưng VidHoa tải qua <b>kênh app bằng thiết bị khách</b> và <b>tự giải mã ngay trong lúc tải</b>, hình sạch như xem trong app Hongguo, không cần tài khoản. Các tập sau tập ' + d.episodes.length + ' bị khoá cho tài khoản app điện thoại.</div>'
-        : '<div class="muted" style="margin-top:6px">Cách tải: VidHoa lấy file gốc qua kênh app Hongguo bằng thiết bị khách ẩn danh (không cần tài khoản). Các tập sau tập ' + d.episodes.length + ' bị Hongguo khoá cho tài khoản trong app điện thoại của họ — khách xem web không lấy được.</div>') + '</div></div>';
-    $('#series-list-title').textContent = 'Danh sách tập (tổng ' + d.total + ')';
+      '<div class="quality-row"><button class="btn-primary" id="hg-all">↓ Tải tất cả ' + d.episodes.length + ' tập</button></div>' +
+      '<div class="muted" style="margin-top:6px">Tập mở tải thẳng từ web, tập gắn nhãn <b>Kênh app</b> app tự lấy qua kênh app' + (d.protected ? ' và <b>tự giải mã</b> khi tải' : '') + ' — anh chỉ cần chọn tập rồi bấm tải, giống hệt bên Bilibili.</div></div></div>';
+    $('#series-list-title').innerHTML = 'Danh sách tập (' + d.episodes.length + ') <span class="ep-legend"><i class="dot fast"></i>tải nhanh<i class="dot slow"></i>tải chậm · qua kênh app</span>';
+    // Cùng một khuôn thẻ tập với Bilibili: bấm thẻ để chọn, thanh ghim đáy để tải các tập đã chọn.
     let html = d.episodes.map((e) =>
-      '<div class="ep-card hg-ep" data-n="' + e.n + '">' + (d.cover ? '<img src="' + esc(httpsImg(d.cover)) + '" alt="">' : '<img alt="">') +
-      '<span class="done-tag" style="background:var(--accent)">Mở</span>' +
-      '<div class="ep-body"><span class="ep-title">' + esc(e.title) + '</span><span class="ep-dur">Bấm để tải</span></div></div>').join('');
+      '<div class="ep-card" title="Tập ' + e.n + (e.duration ? ' · ' + fmtDur(e.duration) : '') + (e.viaApi ? ' · qua kênh app' : ' · tập mở') + '"><span class="ep-num">' + e.n + '</span>' +
+      '<input type="checkbox" data-n="' + e.n + '"><i class="ep-ind ' + (e.viaApi ? 'slow' : 'fast') + '"></i></div>').join('');
     for (let n = d.episodes.length + 1; n <= d.total; n++) {
-      html += '<div class="ep-card" style="opacity:.45">' + (d.cover ? '<img src="' + esc(httpsImg(d.cover)) + '" alt="">' : '<img alt="">') +
-        '<span class="vip-tag">Khoá</span><div class="ep-body"><span class="ep-title">Tập ' + n + '</span><span class="ep-dur">Cần app Hongguo</span></div></div>';
+      html += '<div class="ep-card off"><span class="ep-num">' + n + '</span></div>';
     }
-    $('#series-grid').innerHTML = html;
-    $$('#series-grid .hg-ep').forEach((c) => c.addEventListener('click', () => { const ep = d.episodes.find((x) => x.n === +c.dataset.n); if (ep) hgDownloadEpisode(d.id, ep, d.title, d.cover, false, d.protected); }));
-    $('#hg-all').addEventListener('click', async () => {
-      for (let i = 0; i < d.episodes.length; i++) { toast('Đang lấy tập ' + (i + 1) + '/' + d.episodes.length + '…'); await hgDownloadEpisode(d.id, d.episodes[i], d.title, d.cover, true, d.protected); }
-      toast('Đã xử lý xong ' + d.episodes.length + ' tập mở — xem tiến độ ở Hàng đợi'); showView('queue');
-    });
+    const grid = $('#series-grid');
+    grid.className = 'episode-grid';
+    grid.innerHTML = html;
+    const updateSel = () => { $('#series-selected').textContent = 'Đã chọn ' + $$('#series-grid input[type=checkbox]:checked').length + ' tập'; };
+    $$('#series-grid input[type=checkbox]').forEach((c) => c.addEventListener('change', updateSel));
+    $$('#series-grid .ep-card').forEach((card) => card.addEventListener('click', (ev) => {
+      if (ev.target.tagName === 'INPUT') return;
+      const cb = card.querySelector('input[type=checkbox]');
+      if (cb) { cb.checked = !cb.checked; updateSel(); }
+    }));
+    updateSel();
+    const dlEps = async (eps) => {
+      let ok = 0;
+      for (let i = 0; i < eps.length; i++) { toast('Đang lấy tập ' + eps[i].n + '/' + d.episodes.length + '…'); if (await hgDownloadEpisode(d.id, eps[i], d.title, d.cover, true, d.protected)) ok++; }
+      toast('Đã lấy ' + ok + '/' + eps.length + ' tập — xem tiến độ ở Hàng đợi'); showView('queue');
+    };
+    $('#hg-all').addEventListener('click', () => dlEps(d.episodes));
+    $('#series-download-selected').onclick = () => {
+      const picked = $$('#series-grid input[type=checkbox]:checked').map((c) => d.episodes.find((x) => x.n === +c.dataset.n)).filter(Boolean);
+      if (!picked.length) return toast('Chưa chọn tập nào');
+      dlEps(picked);
+    };
   } catch (e) { $('#series-head').innerHTML = '<p class="empty status-err">Không mở được bộ này: ' + esc(e.message) + '</p>'; }
 }
+// Nhãn tiếng Việt cho thẻ thể loại Trung (chỉ đổi chữ hiển thị, tên gốc vẫn gửi cho API)
+const VI_CAT = { '都市': 'Đô thị', '青春': 'Thanh xuân', '现代言情': 'Ngôn tình hiện đại', '豪门': 'Hào môn', '大女主': 'Nữ cường', '逆袭': 'Nghịch tập', '打脸虐渣': 'Vả mặt tra nam', '穿越': 'Xuyên không', '推荐': 'Đề xuất', '情节': 'Tình tiết', '角色': 'Nhân vật', '主题': 'Chủ đề', '最新': 'Mới nhất', '精选': 'Tuyển chọn', '女帝': 'Nữ đế', '民国': 'Dân quốc', '萌宝': 'Bảo bảo', '超能': 'Siêu năng', '甜宠': 'Ngọt sủng', '种田': 'Điền văn', '豪门恩怨': 'Hào môn ân oán', '求生': 'Sinh tồn', '古代': 'Cổ đại', '古装': 'Cổ trang', '历史': 'Lịch sử', '悬疑': 'Hồi hộp', '虐恋': 'Ngược luyến', '婚恋': 'Hôn nhân', '总裁': 'Tổng tài', '战神': 'Chiến thần', '神医': 'Thần y', '重生': 'Trọng sinh', '复仇': 'Báo thù', '宫斗': 'Cung đấu', '宅斗': 'Trạch đấu', '家庭': 'Gia đình', '女性成长': 'Nữ trưởng thành', '职场': 'Công sở', '校园': 'Học đường', '武侠': 'Võ hiệp', '仙侠': 'Tiên hiệp', '玄幻': 'Huyền huyễn', '科幻': 'Khoa học viễn tưởng', '恐怖': 'Kinh dị', '喜剧': 'Hài hước', '爱情': 'Tình cảm', '现代': 'Hiện đại', '年代': 'Niên đại', '乡村': 'Nông thôn', '赘婿': 'Ở rể', '修仙': 'Tu tiên', '系统': 'Hệ thống', '无敌': 'Vô địch', '热血': 'Nhiệt huyết', '现言': 'Ngôn tình hiện đại', '古言': 'Ngôn tình cổ đại', '闪婚': 'Cưới chớp nhoáng', '先婚后爱': 'Cưới trước yêu sau', '破镜重圆': 'Gương vỡ lại lành', '追妻': 'Truy thê', '马甲': 'Giấu thân phận', '世情': 'Thế tình', '情感流': 'Tình cảm', '2D漫': 'Truyện 2D', '漫剧': 'Truyện kịch', '动态漫': 'Truyện động', '草根逆袭': 'Nghịch tập', '大男主': 'Nam cường', '奇幻': 'Kỳ ảo', '末世': 'Mạt thế', '灵异': 'Linh dị', '犯罪': 'Tội phạm', '谍战': 'Điệp chiến', '军旅': 'Quân đội', '商战': 'Thương chiến', '医术': 'Y thuật', '风水': 'Phong thuỷ', '鉴宝': 'Giám bảo', '赌石': 'Đổ thạch', '娱乐圈': 'Giới giải trí', '电竞': 'Esports', '体育': 'Thể thao', '美食': 'Ẩm thực', '旅游': 'Du lịch', '宠物': 'Thú cưng', '动物': 'Động vật', '亲情': 'Tình thân', '友情': 'Tình bạn', '成长': 'Trưởng thành', '励志': 'Nghị lực', '正能量': 'Tích cực', '现实': 'Hiện thực', '社会': 'Xã hội', '伦理': 'Luân lý', '婆媳': 'Mẹ chồng nàng dâu', '离婚': 'Ly hôn', '再婚': 'Tái hôn', '带球跑': 'Mang thai bỏ trốn', '替嫁': 'Cưới thay', '冲喜': 'Cưới xung hỷ', '和离': 'Hoà ly', '嫡女': 'Đích nữ', '庶女': 'Thứ nữ', '王妃': 'Vương phi', '皇后': 'Hoàng hậu', '太子': 'Thái tử', '将军': 'Tướng quân', '首富': 'Người giàu nhất', '神豪': 'Thần hào', '龙王': 'Long vương', '战王': 'Chiến vương', '医妃': 'Y phi', '毒妃': 'Độc phi', '农女': 'Nông nữ', '弃妃': 'Phế phi', '嫡妃': 'Đích phi', '最新短剧': 'Mới nhất', '反派': 'Phản diện', '寻亲': 'Tìm người thân', '读心术': 'Đọc tâm trí', '律政': 'Luật pháp', '宫女': 'Cung nữ', '职场商战': 'Công sở thương chiến', '古装仙侠': 'Cổ trang tiên hiệp', '权谋': 'Quyền mưu', '追夫火葬场': 'Truy phu', '青梅竹马': 'Thanh mai trúc mã', '仿真人动态漫': 'Truyện động chân thực', '神话': 'Thần thoại', '女高手下山': 'Nữ cao thủ xuống núi', '竞赛': 'Thi đấu', '欢喜冤家': 'Oan gia vui vẻ', '年代剧': 'Kịch niên đại', '偷听心声': 'Nghe lén tiếng lòng', '废柴': 'Phế sài', '公主': 'Công chúa', '古穿今': 'Xưa xuyên nay', '亲情剧': 'Kịch tình thân', '致富': 'Làm giàu', '奇幻脑洞': 'Kỳ ảo sáng tạo', '强者回归': 'Cường giả trở về', '现代奇幻': 'Kỳ ảo hiện đại', '毒士': 'Độc sĩ', '追妻火葬场': 'Truy thê', '小人物': 'Người nhỏ bé', '弃少': 'Thiếu gia bị bỏ', '功夫': 'Kungfu', '小说漫': 'Truyện tiểu thuyết', '玄学': 'Huyền học', '玄幻仙侠': 'Huyền huyễn tiên hiệp', '轻松': 'Nhẹ nhàng', '包租公': 'Chủ trọ', '戏曲歌舞': 'Hí kịch ca vũ', '民国剧': 'Kịch dân quốc', '迪化': 'Tự suy diễn', '战争': 'Chiến tranh', '替身': 'Thế thân', '原配': 'Chính thất', '神眼': 'Thần nhãn', '长生': 'Trường sinh', '暗恋': 'Thầm yêu', '换亲': 'Đổi hôn', '抗战谍战': 'Kháng chiến điệp báo', '电视剧': 'Phim truyền hình', '穿越时空': 'Xuyên thời không', '高手下山': 'Cao thủ xuống núi', '真假千金': 'Thiên kim thật giả', '中年婚恋': 'Hôn nhân trung niên', '空间': 'Không gian', '错认': 'Nhận nhầm', '厨神': 'Thần bếp', '家庭主妇': 'Nội trợ', '女总裁': 'Nữ tổng tài', '虐渣': 'Ngược tra', '今古连通': 'Xưa nay liên thông', '电影': 'Điện ảnh', '3D漫': 'Truyện 3D', '古代言情': 'Ngôn tình cổ đại', '师生情': 'Tình thầy trò', '千金': 'Thiên kim', '沙雕漫': 'Truyện hài nhảm', '婚姻': 'Hôn nhân', '家国情仇': 'Ân oán gia quốc', '中年': 'Trung niên', '综艺': 'Tạp kỹ', '传承觉醒': 'Truyền thừa thức tỉnh', '功夫武打': 'Võ thuật', '团宠': 'Đoàn sủng', '情感': 'Tình cảm', '后悔流': 'Hối hận', '集数': 'Theo số tập' };
+function viCat(name) { return VI_CAT[String(name || '').trim()] || name; }
+
+// ---------- Tây Phạn (西饭） ----------
+const xfCat = { cat: null, offset: 0, hasMore: false, loading: false };
+function xfCardHtml(it) {
+  return '<div class="poster-card" data-xf="' + esc(it.key) + '"><img src="' + esc(httpsImg(it.cover)) + '" alt="" loading="lazy"><div class="p-title">' + esc(it.title) + '</div><div class="p-meta">' + (it.total ? it.total + ' tập' : '') + '</div></div>';
+}
+async function xfLoadPage(reset) {
+  if (xfCat.loading || !xfCat.cat) return;
+  xfCat.loading = true;
+  const grid = $('#xf-grid'); const more = $('#xf-more');
+  try {
+    if (reset) { xfCat.offset = 0; grid.innerHTML = '<p class="empty">Đang tải…</p>'; }
+    const r = await window.api.xifanCatalog(xfCat.cat, xfCat.offset);
+    xfCat.offset = r.nextOffset; xfCat.hasMore = r.hasMore;
+    const html = (r.items || []).map(xfCardHtml).join('');
+    if (reset) grid.innerHTML = html || '<p class="empty">Chưa có dữ liệu ở mục này.</p>';
+    else grid.insertAdjacentHTML('beforeend', html);
+    $$('#xf-grid [data-xf]').forEach((c) => { if (!c.dataset.bound) { c.dataset.bound = '1'; c.addEventListener('click', () => { const [src, id] = c.dataset.xf.split(':'); openXfSeries(src, id); }); } });
+    more.style.display = xfCat.hasMore ? '' : 'none';
+  } catch (e) {
+    if (reset) grid.innerHTML = '<p class="empty status-err">Không tải được Tây Phạn: ' + esc(e.message) + '</p>';
+    more.style.display = 'none';
+  } finally { xfCat.loading = false; }
+}
+async function loadXifan() {
+  try {
+    const cats = await window.api.xifanCategories();
+    $('#xf-tabs').innerHTML = cats.slice(0, 12).map((c, i) => '<button data-xftab="' + i + '"' + (i === 0 ? ' class="sel"' : '') + '>' + esc(viCat(c.name)) + '</button>').join('');
+    $$('#xf-tabs [data-xftab]').forEach((b) => b.addEventListener('click', () => {
+      $$('#xf-tabs [data-xftab]').forEach((x) => x.classList.toggle('sel', x === b));
+      xfCat.cat = cats[+b.dataset.xftab]; xfLoadPage(true);
+    }));
+    xfCat.cat = cats[0];
+    const mb = $('#xf-more'); if (mb) mb.addEventListener('click', () => xfLoadPage(false));
+    xfLoadPage(true);
+  } catch (e) { $('#xf-grid').innerHTML = '<p class="empty status-err">Không tải được Tây Phạn: ' + esc(e.message) + '</p>'; }
+}
+async function xfDownloadEpisodes(d, eps) {
+  const locked = eps.filter((e) => !e.unlock).length;
+  if (locked) toast('Có ' + locked + ' tập khoá — bản tải về có thể bị rút gọn (bản xem thử của Tây Phạn)', 5200);
+  let ok = 0;
+  for (let i = 0; i < eps.length; i++) {
+    const ep = eps[i];
+    toast('Đang lấy tập ' + ep.n + '/' + d.episodes.length + '…');
+    try {
+      const final = await window.api.xifanResolve(ep.playUrl);
+      await window.api.enqueue({ url: ep.playUrl, platform: 'xifan', title: d.title + ' — Tập ' + ep.n, thumbnail: d.cover, quality: 1080, directUrl: final, id: 'xifan-' + d.source + '-' + d.id + '-' + ep.n });
+      ok++;
+    } catch (e) { toast('Tập ' + ep.n + ' lỗi: ' + e.message); }
+  }
+  toast('Đã thêm ' + ok + '/' + eps.length + ' tập vào hàng đợi'); showView('queue');
+}
+async function openXfSeries(source, id) {
+  showView('series');
+  $('#series-head').innerHTML = '<p class="empty">Đang mở bộ phim…</p>'; $('#series-grid').innerHTML = '';
+  $('#series-list-title').textContent = 'Danh sách tập';
+  document.querySelector('.series-foot').style.display = '';
+  try {
+    const d = await window.api.xifanSeries(source, id);
+    const openCount = d.episodes.filter((e) => e.unlock).length;
+    $('#series-head').innerHTML =
+      '<div class="series-head">' + (d.cover ? '<img src="' + esc(httpsImg(d.cover)) + '" alt="">' : '') +
+      '<div><div class="s-title">' + esc(d.title) + '</div>' +
+      '<div class="muted" style="margin:6px 0">Tây Phạn · ' + d.episodes.length + ' tập · ' + openCount + ' tập mở tải trọn · Không cần đăng nhập' +
+      (d.desc ? '<br><span style="display:inline-block;max-width:640px">' + esc(d.desc.slice(0, 160)) + '…</span>' : '') + '</div>' +
+      '<div class="quality-row"><button class="btn-primary" id="xf-all">↓ Tải tất cả ' + d.episodes.length + ' tập</button></div>' +
+      '<div class="muted" style="margin-top:6px">Tập chấm <b>xanh</b> tải trọn; tập chấm <b>vàng</b> là tập khoá — Tây Phạn chỉ cấp bản rút gọn cho khách.</div></div></div>';
+    $('#series-list-title').innerHTML = 'Danh sách tập (' + d.episodes.length + ') <span class="ep-legend"><i class="dot fast"></i>tải trọn<i class="dot slow"></i>tập khoá · bản rút gọn</span>';
+    const grid = $('#series-grid');
+    grid.className = 'episode-grid';
+    grid.innerHTML = d.episodes.map((e) =>
+      '<div class="ep-card" title="Tập ' + e.n + (e.duration ? ' · ' + fmtDur(e.duration) : '') + (e.unlock ? ' · tải trọn' : ' · tập khoá, bản rút gọn') + '"><span class="ep-num">' + e.n + '</span>' +
+      '<input type="checkbox" data-n="' + e.n + '"><i class="ep-ind ' + (e.unlock ? 'fast' : 'slow') + '"></i></div>').join('');
+    const updateSel = () => { $('#series-selected').textContent = 'Đã chọn ' + $$('#series-grid input[type=checkbox]:checked').length + ' tập'; };
+    $$('#series-grid input[type=checkbox]').forEach((c) => c.addEventListener('change', updateSel));
+    $$('#series-grid .ep-card').forEach((card) => card.addEventListener('click', (ev) => {
+      if (ev.target.tagName === 'INPUT') return;
+      const cb = card.querySelector('input[type=checkbox]');
+      if (cb) { cb.checked = !cb.checked; updateSel(); }
+    }));
+    updateSel();
+    $('#xf-all').addEventListener('click', () => xfDownloadEpisodes(d, d.episodes));
+    $('#series-download-selected').onclick = () => {
+      const picked = $$('#series-grid input[type=checkbox]:checked').map((c) => d.episodes.find((x) => x.n === +c.dataset.n)).filter(Boolean);
+      if (!picked.length) return toast('Chưa chọn tập nào');
+      xfDownloadEpisodes(d, picked);
+    };
+  } catch (e) { $('#series-head').innerHTML = '<p class="empty status-err">Không mở được bộ này: ' + esc(e.message) + '</p>'; }
+}
+
+// ---------- Hà Mã （河马剧场） ----------
+let hmHomeData = null;
+function hmCardHtml(it) {
+  return '<div class="poster-card" data-hm="' + esc(it.id) + '"><img src="' + esc(httpsImg(it.cover)) + '" alt="" loading="lazy"><div class="p-title">' + esc(it.title) + '</div><div class="p-meta">' + (it.total ? it.total + ' tập' : '') + (it.sub ? ' · ' + esc(it.sub) : '') + '</div></div>';
+}
+function hmBindCards() {
+  $$('#hm-grid [data-hm]').forEach((c) => { if (!c.dataset.bound) { c.dataset.bound = '1'; c.addEventListener('click', () => openHmSeries(c.dataset.hm)); } });
+}
+async function loadHema() {
+  try {
+    hmHomeData = await window.api.hemaHome();
+    const tabs = [];
+    (hmHomeData.columns || []).forEach((c, i) => tabs.push({ kind: 'col', idx: i, name: c.name.replace(/短剧/g, '') || c.name }));
+    (hmHomeData.types || []).slice(0, 12).forEach((t) => tabs.push({ kind: 'type', id: t.id, name: t.name }));
+    $('#hm-tabs').innerHTML = tabs.map((t, i) => '<button data-hmtab="' + i + '"' + (i === 0 ? ' class="sel"' : '') + '>' + esc(viCat(t.name)) + '</button>').join('');
+    const showTab = async (t) => {
+      const grid = $('#hm-grid');
+      grid.innerHTML = '<p class="empty">Đang tải…</p>';
+      try {
+        const items = t.kind === 'col' ? hmHomeData.columns[t.idx].items : (await window.api.hemaBrowse(t.id)).items;
+        grid.innerHTML = items.map(hmCardHtml).join('') || '<p class="empty">Chưa có dữ liệu ở mục này.</p>';
+        hmBindCards();
+      } catch (e) { grid.innerHTML = '<p class="empty status-err">Không tải được Hà Mã: ' + esc(e.message) + '</p>'; }
+    };
+    $$('#hm-tabs [data-hmtab]').forEach((b) => b.addEventListener('click', () => {
+      $$('#hm-tabs [data-hmtab]').forEach((x) => x.classList.toggle('sel', x === b));
+      showTab(tabs[+b.dataset.hmtab]);
+    }));
+    if (tabs.length) showTab(tabs[0]);
+  } catch (e) { $('#hm-grid').innerHTML = '<p class="empty status-err">Không tải được Hà Mã: ' + esc(e.message) + '</p>'; }
+}
+async function hmDownloadEpisodes(d, eps) {
+  for (const ep of eps) {
+    await window.api.enqueue({ url: 'https://www.kuaikaw.cn/drama/' + d.id, platform: 'hema', title: d.title + ' — Tập ' + ep.n, thumbnail: d.cover, quality: 720, directUrl: ep.url, id: 'hema-' + d.id + '-' + ep.n });
+  }
+  toast('Đã thêm ' + eps.length + ' tập vào hàng đợi'); showView('queue');
+}
+async function openHmSeries(id) {
+  showView('series');
+  $('#series-head').innerHTML = '<p class="empty">Đang mở bộ phim…</p>'; $('#series-grid').innerHTML = '';
+  $('#series-list-title').textContent = 'Danh sách tập';
+  document.querySelector('.series-foot').style.display = '';
+  try {
+    const d = await window.api.hemaSeries(id);
+    const free = d.episodes.filter((e) => !e.charge && e.url);
+    $('#series-head').innerHTML =
+      '<div class="series-head">' + (d.cover ? '<img src="' + esc(httpsImg(d.cover)) + '" alt="">' : '') +
+      '<div><div class="s-title">' + esc(d.title) + '</div>' +
+      '<div class="muted" style="margin:6px 0">Hà Mã · ' + d.episodes.length + ' tập · ' + free.length + ' tập miễn phí tải được · Không cần đăng nhập' +
+      (d.desc ? '<br><span style="display:inline-block;max-width:640px">' + esc(d.desc.slice(0, 160)) + '…</span>' : '') + '</div>' +
+      '<div class="quality-row"><button class="btn-primary" id="hm-all">↓ Tải ' + free.length + ' tập miễn phí</button></div>' +
+      '<div class="muted" style="margin-top:6px">Tập chấm <b>xanh</b> là tập miễn phí, tải thẳng 720p; tập chấm <b>đỏ</b> là tập thu phí — web Hà Mã không cấp link cho khách nên chưa tải được.</div></div></div>';
+    $('#series-list-title').innerHTML = 'Danh sách tập (' + d.episodes.length + ') <span class="ep-legend"><i class="dot fast"></i>miễn phí · tải được<i class="dot hard"></i>thu phí · chưa tải được</span>';
+    const grid = $('#series-grid');
+    grid.className = 'episode-grid';
+    grid.innerHTML = d.episodes.map((e) => {
+      const ok = !e.charge && e.url;
+      return '<div class="ep-card' + (ok ? '' : ' off') + '" title="Tập ' + e.n + (ok ? ' · miễn phí' : ' · tập thu phí — chưa tải được') + '"><span class="ep-num">' + e.n + '</span>' +
+        (ok ? '<input type="checkbox" data-n="' + e.n + '">' : '') + '<i class="ep-ind ' + (ok ? 'fast' : 'hard') + '"></i></div>';
+    }).join('');
+    const updateSel = () => { $('#series-selected').textContent = 'Đã chọn ' + $$('#series-grid input[type=checkbox]:checked').length + ' tập'; };
+    $$('#series-grid input[type=checkbox]').forEach((c) => c.addEventListener('change', updateSel));
+    $$('#series-grid .ep-card').forEach((card) => card.addEventListener('click', (ev) => {
+      if (ev.target.tagName === 'INPUT') return;
+      const cb = card.querySelector('input[type=checkbox]');
+      if (cb) { cb.checked = !cb.checked; updateSel(); }
+    }));
+    updateSel();
+    $('#hm-all').addEventListener('click', () => { if (!free.length) return toast('Bộ này không có tập miễn phí'); hmDownloadEpisodes(d, free); });
+    $('#series-download-selected').onclick = () => {
+      const picked = $$('#series-grid input[type=checkbox]:checked').map((c) => d.episodes.find((x) => x.n === +c.dataset.n)).filter(Boolean);
+      if (!picked.length) return toast('Chưa chọn tập nào');
+      hmDownloadEpisodes(d, picked);
+    };
+  } catch (e) { $('#series-head').innerHTML = '<p class="empty status-err">Không mở được bộ này: ' + esc(e.message) + '</p>'; }
+}
+
 function hgPickCands(net) {
   // Bỏ link xem thử 10 giây /video/public/. Luồng của Hongguo có 2 dạng: (1) file .mp4
   // nguyên; (2) DASH track rời — URL KHÔNG đuôi, hình ở ".../media-video-avc1/" và tiếng
@@ -567,6 +929,19 @@ async function hgCollect(playerUrl) {
   return found;
 }
 async function hgDownloadEpisode(seriesId, ep, seriesTitle, cover, quiet, prot) {
+  // Tập MỞ trên web (có mã v1_...): thử trước kênh web chính thức fallback-play-info —
+  // trả file MP4 360p trọn tập, tải thẳng, không cần kênh app (kênh app đang bị cổng
+  // phát trả rỗng) và không cần mở trang bắt luồng.
+  if (ep.vid) {
+    try {
+      const f = await window.api.hongguoFallback(ep.vid);
+      if (f && f.url) {
+        await window.api.enqueue({ url: ep.playerUrl, platform: 'hongguo', title: seriesTitle + ' — ' + ep.title, thumbnail: cover || '', quality: 360, directUrl: f.url, minDur: 25, id: 'hongguo-' + seriesId + '-' + ep.n });
+        if (!quiet) toast('Đã thêm ' + ep.title + ' vào hàng đợi tải (kênh web 360p)');
+        return true;
+      }
+    } catch (e) { try { window.api.grabLog({ kind: 'hg-fallback-fail', series: String(seriesId), ep: ep.n, msg: e.message }); } catch (_) {} }
+  }
   // Đường chính cho MỌI tập Hongguo: kênh API của app Hongguo bằng thiết bị khách
   // ẩn danh — lấy file gốc kèm khoá mã hoá, main tự giải mã ngay trong lúc tải.
   // Đây là đường duy nhất lấy được hình thật của các bộ bật mã hoá chống tải
@@ -575,12 +950,12 @@ async function hgDownloadEpisode(seriesId, ep, seriesTitle, cover, quiet, prot) 
   try {
     if (!quiet) toast('Đang lấy luồng ' + ep.title + '…');
     const r = await window.api.hongguoResolve(seriesId, ep.n);
-    await window.api.enqueue({ url: ep.playerUrl, platform: 'hongguo', title: seriesTitle + ' — ' + ep.title, thumbnail: cover || '', quality: 1080, directUrl: r.url, audioUrl: r.audioUrl || undefined, decKey: r.decKey || undefined, minDur: 25, id: 'hongguo-' + seriesId + '-' + ep.n });
+    await window.api.enqueue({ url: ep.playerUrl, platform: 'hongguo', title: seriesTitle + ' — ' + ep.title, thumbnail: cover || '', quality: 1080, directUrl: r.url, audioUrl: r.audioUrl || undefined, decKey: r.decKey || undefined, ua: r.ua || undefined, minDur: 25, id: 'hongguo-' + seriesId + '-' + ep.n });
     toast('Đã thêm ' + ep.title + ' vào hàng đợi tải');
     return true;
   } catch (e) {
     try { window.api.grabLog({ kind: 'hg-api-fail', series: String(seriesId), ep: ep.n, msg: e.message }); } catch (_) {}
-    if (prot) { toast('Chưa lấy được ' + ep.title + ': ' + e.message); return false; }
+    if (prot || ep.viaApi) { toast('Chưa lấy được ' + ep.title + ': ' + e.message); return false; }
     return hgGrabEpisode(ep, seriesTitle, cover, quiet);
   }
 }
@@ -684,6 +1059,8 @@ async function hgRecordEpisode(ep, seriesTitle, cover, quiet) {
   } catch (e) { clearInterval(clock); $('#browse-result').innerHTML = ''; log('rec-throw', { msg: e.message }); toast('Thu bị lỗi: ' + e.message); return false; }
 }
 loadHongguo();
+loadXifan();
+loadHema();
 
 // ---------- Hongguo: tự bỏ qua màn hình chào tải app (che kín trang chủ, rất khó chịu) ----------
 const HG_CLEAN_JS = `(() => {
@@ -768,6 +1145,8 @@ $('#bw-fresh').addEventListener('click', async () => {
 
 // Tác giả của app — Tiến Thuận (hàng ở cuối Cài đặt + mục Tác giả)
 $('#set-author-fb').addEventListener('click', () => window.api.openExternal('https://www.facebook.com/tienthuan.official'));
+$('#set-author-donate').addEventListener('click', () => window.api.openExternal('https://donate.stripe.com/eVqeVe2bs2I12zy0fSgA800'));
+$('#side-donate').addEventListener('click', () => window.api.openExternal('https://donate.stripe.com/eVqeVe2bs2I12zy0fSgA800'));
 
 // ---------- Trang profile tác giả ----------
 function openProfile(a) {
@@ -791,6 +1170,7 @@ function openProfile(a) {
     '<div class="profile-card">' +
     '<div class="profile-row"><span class="p-label">Facebook</span><span class="p-value"><a class="p-link" id="pf-link" href="#">' + esc(a.url) + '</a></span></div>' +
     (isOwner ? '<div class="profile-row"><span class="p-label">Website</span><span class="p-value"><a class="p-link" id="pf-vox2" href="#">VoxStudio · voxstudio.vn</a></span></div>' : '') +
+    (isOwner ? '<div class="profile-row"><span class="p-label">Ủng hộ</span><span class="p-value"><a class="p-link" id="pf-donate" href="#">Ủng hộ VidHoa qua Stripe — trả bằng thẻ, tuỳ tâm</a></span></div>' : '') +
     (isOwner ? '<div class="profile-row"><span class="p-label">Ứng dụng</span><span class="p-value">VidHoa — tải video đa nền tảng Trung Quốc, không cần đăng nhập</span></div>' : '') +
     '<div class="profile-row"><span class="p-label">Theo dõi từ</span><span class="p-value">' + (a.addedAt ? new Date(a.addedAt).toLocaleDateString('vi-VN') : '—') + '</span></div>' +
     '</div></div>';
@@ -801,11 +1181,15 @@ function openProfile(a) {
   if (pfVox) pfVox.addEventListener('click', (e) => { e.preventDefault(); window.api.openExternal('https://voxstudio.vn'); });
   const pfVox2 = $('#pf-vox2');
   if (pfVox2) pfVox2.addEventListener('click', (e) => { e.preventDefault(); window.api.openExternal('https://voxstudio.vn'); });
+  const pfDonate = $('#pf-donate');
+  if (pfDonate) pfDonate.addEventListener('click', (e) => { e.preventDefault(); window.api.openExternal('https://donate.stripe.com/eVqeVe2bs2I12zy0fSgA800'); });
 }
 
-// Thẻ tác giả ở Trang chủ: link Facebook mở trình duyệt ngoài, Profile mở trang profile
-$('#author-fb-btn').addEventListener('click', () => window.api.openExternal('https://www.facebook.com/tienthuan.official'));
-$('#author-profile-btn').addEventListener('click', () => {
+// (Thẻ tác giả đã bỏ khỏi Trang chủ cho gọn — thông tin tác giả nằm ở mục Tác giả.)
+const _afb = $('#author-fb-btn');
+if (_afb) _afb.addEventListener('click', () => window.api.openExternal('https://www.facebook.com/tienthuan.official'));
+const _apb = $('#author-profile-btn');
+if (_apb) _apb.addEventListener('click', () => {
   const a = S.authors.find((x) => x.id === 'a-fb-tienthuan') || { name: 'Tiến Thuận', platform: 'facebook', url: 'https://www.facebook.com/tienthuan.official', addedAt: '2026-11-28T10:05:00.000Z' };
   openProfile(a);
 });
