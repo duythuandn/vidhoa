@@ -14,13 +14,13 @@ VidHoa miễn phí và mã nguồn mở. Nếu app hữu ích với bạn, có t
 
 ## Ảnh chụp màn hình
 
-| Trang chủ — kho phim Bilibili | Lướt web — xem và tải ngay tại trang |
+| Trang chủ — kho phim ngắn Hồng Quả | Trang chủ — kho phim Tây Phạn |
 |---|---|
-| ![Trang chủ](docs/screenshots/trang-chu.jpg) | ![Lướt web](docs/screenshots/luot-web.jpg) |
+| ![Trang chủ Hồng Quả](docs/screenshots/home-hongguo.jpg) | ![Trang chủ Tây Phạn](docs/screenshots/home-xifan.jpg) |
 
-| Hàng đợi tải | Thư viện |
+| Lướt web khách — xem và tải ngay tại trang | Thư viện video đã tải |
 |---|---|
-| ![Hàng đợi tải](docs/screenshots/hang-doi-tai.jpg) | ![Thư viện](docs/screenshots/thu-vien.jpg) |
+| ![Lướt web](docs/screenshots/browse-douyin.jpg) | ![Thư viện](docs/screenshots/library.jpg) |
 
 ## Nguồn hỗ trợ
 
