@@ -26,13 +26,41 @@ VidHoa miễn phí và mã nguồn mở. Nếu app hữu ích với bạn, có t
 
 | Nguồn | Trạng thái |
 |---|---|
-| **Bilibili** | Tải lẻ tới 1080p, kéo toàn bộ kênh UP chủ, kho phim bộ (khách tối đa 480p, tập Hội viên cần Premium) |
-| **Douyin** | Tải qua trình duyệt khách tích hợp (bắt luồng ở tầng mạng) |
-| **Hongguo (phim ngắn)** | Kho phim trong app, lấy đủ các tập mở cho khách |
-| **Kuaishou** | Dán link video để tải (parser không cần đăng nhập) |
-| **YouTube / TikTok / Weibo...** | Qua yt-dlp |
+| **Bilibili** | Tải lẻ tới 1080p, kéo toàn bộ kênh UP chủ, kho phim bộ (khách tối đa 480p, tập Hội viên chỉ tải được 6 phút xem thử) |
+| **Douyin （抖音）** | Dán link tải ngay tại Trang chủ, hoặc lướt bằng trình duyệt khách tích hợp (bắt luồng ở tầng mạng) |
+| **Hongguo — Hồng Quả （红果短剧）** | Kho phim ngắn trong app, tải **trọn bộ** kể cả tập khoá qua kênh app |
+| **Xifan — Tây Phạn （西饭短剧）** | Kho phim ngắn trong app; tập mở tải trọn, tập khoá có bản rút gọn |
+| **Hema — Hà Mã （河马剧场）** | Kho phim ngắn trong app; các tập miễn phí (thường là 5 tập đầu) tải trực tiếp 720p |
+| **Kuaishou （快手）** | Dán link video để tải (parser không cần đăng nhập) |
+| **YouTube / TikTok / Weibo...** | Qua yt-dlp; YouTube tự ưu tiên H.264 + AAC và tự chuyển mã nếu gặp AV1/Opus để mở được ở mọi trình phát |
 | AcFun / Tencent / iQIYI / MGTV / Youku | Dán link qua yt-dlp — nội dung VIP/khoá vùng có thể không tải được |
 | Xiaohongshu | **Không hỗ trợ** — nền tảng chặn phiên khách ở tầng máy chủ (bắt đăng nhập) |
+
+## Hỏi đáp (FAQ)
+
+**VidHoa là gì?**
+VidHoa là ứng dụng desktop miễn phí, mã nguồn mở (MIT) cho macOS và Windows, dùng để tải video từ các nền tảng Trung Quốc như Douyin, Bilibili, Kuaishou và tải trọn bộ phim ngắn từ Hồng Quả （红果短剧）, Tây Phạn （西饭）, Hà Mã （河马剧场）. Điểm khác biệt: VidHoa chạy hoàn toàn bằng phiên khách ẩn danh — không cần đăng nhập, không cần tài khoản Trung Quốc, không dùng cookie cá nhân.
+
+**Làm sao tải video Douyin （抖音） không cần tài khoản?**
+Cài VidHoa, dán link video Douyin vào ô dán link ở Trang chủ rồi bấm "Kéo về" — app tự bắt luồng video bằng phiên khách và tải về dạng MP4 có đủ hình và tiếng. Cũng có thể mở mục Lướt web trong app, xem Douyin như khách và bấm "Tải video ở trang này".
+
+**Làm sao tải trọn bộ phim ngắn Hồng Quả （红果短剧）?**
+Mở Trang chủ của VidHoa — kho phim Hồng Quả hiện sẵn với tìm kiếm và các mục thể loại/bảng xếp hạng. Mở một bộ, bấm "Tải tất cả" để tải trọn bộ, kể cả các tập bị khoá trên web (app tải qua kênh app riêng).
+
+**Tải video Bilibili không đăng nhập thì được chất lượng bao nhiêu?**
+Khách ẩn danh tải được tối đa khoảng 480p với phim bộ và tới 1080p với một số video lẻ. Tập Hội viên (Premium) không đăng nhập chỉ tải được 6 phút xem thử — muốn tải đủ cần tài khoản Premium của chính bạn, VidHoa không hỗ trợ đường vòng cho nội dung VIP.
+
+**VidHoa có miễn phí không? Có cần cài thêm phần mềm gì không?**
+Miễn phí hoàn toàn và mã nguồn mở. App tự tải yt-dlp và ffmpeg ở lần chạy đầu tiên — bạn chỉ cần cài VidHoa là dùng được.
+
+**Vì sao VidHoa không tải được Xiaohongshu （小红书） và tập VIP của Tencent/iQIYI/Youku?**
+Các nền tảng này chặn phiên khách ngay ở tầng máy chủ và bắt đăng nhập bằng tài khoản thật. VidHoa giữ nguyên tắc chỉ dùng phiên khách nên không hỗ trợ — đây là giới hạn của nền tảng, không phải lỗi của app.
+
+**VidHoa chạy trên hệ điều hành nào?**
+macOS (chip Apple Silicon và Intel) và Windows. Tải bản cài mới nhất ở mục Releases của repo này.
+
+**Is there an English summary?**
+VidHoa is a free, open-source desktop app (macOS + Windows) to download videos from Chinese platforms — Douyin, Bilibili, Kuaishou — and full short-drama series from Hongguo （红果短剧）, Xifan （西饭） and Hema （河马剧场） — with no account and no login: everything runs on an anonymous guest session. Paste a link, pull a whole channel or series, and download everything as MP4.
 
 ## Tính năng chính
 
