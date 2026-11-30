@@ -71,5 +71,5 @@
     "start": "electron .",
     "test:engine": "node test/test-engine.js"
   },
-  "version": "1.9.81"
+  "version": "1.9.83"
 }

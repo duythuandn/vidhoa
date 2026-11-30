@@ -14,8 +14,8 @@ function platName(id) { return ({ douyin: 'Douyin', bilibili: 'Bilibili', xiaoho
 // ---------- Điều hướng ----------
 $$('.nav-item').forEach((b) => b.addEventListener('click', () => {
   if (b.dataset.view === 'authors') {
-    const owner = S.authors.find((x) => x.id === 'a-fb-tienthuan');
-    if (owner) { openProfile(owner); return; }
+    const owner = S.authors.find((x) => x.id === 'a-fb-tienthuan') || { id: 'a-fb-tienthuan', name: 'Tiến Thuận', platform: 'facebook', url: 'https://www.facebook.com/tienthuan.official', addedAt: '2026-11-28T10:05:00.000Z' };
+    openProfile(owner); return;
   }
   showView(b.dataset.view);
 }));
