@@ -297,6 +297,36 @@ $$('#set-concurrency button').forEach((b) => b.addEventListener('click', () => {
 $('#set-dir-pick').addEventListener('click', async () => { const d = await window.api.pickDir(); if (d) { $('#set-dir').value = d; S.settings.downloadDir = d; persistSettings(); } });
 $('#set-guide').addEventListener('click', () => window.api.openGuide());
 
+// ---------- Cập nhật ----------
+const CUR_VER = (($('.side-ver') || {}).textContent || '').replace(/^v/, '');
+let updPhase = 'idle', updVer = '', updPct = 0, updToastShown = false;
+function renderUpdate() {
+  const desc = $('#set-update-desc'); const btn = $('#set-update-btn');
+  if (!desc || !btn) return;
+  btn.disabled = false;
+  if (updPhase === 'checking') { desc.textContent = 'Đang kiểm tra bản mới…'; btn.textContent = 'Đang kiểm tra…'; btn.disabled = true; }
+  else if (updPhase === 'available') { desc.textContent = 'Đã có bản mới v' + updVer + ' — bấm nút để tải về'; btn.textContent = 'Tải bản mới v' + updVer; }
+  else if (updPhase === 'downloading') { desc.textContent = 'Đang tải bản mới… ' + updPct + '%'; btn.textContent = 'Đang tải… ' + updPct + '%'; btn.disabled = true; }
+  else if (updPhase === 'downloaded') { desc.textContent = 'Đã tải xong bản mới v' + updVer + ' — khởi động lại app để cài'; btn.textContent = 'Khởi động lại để cập nhật'; }
+  else if (updPhase === 'none') { desc.textContent = 'Bạn đang dùng bản mới nhất (v' + CUR_VER + ')'; btn.textContent = 'Kiểm tra cập nhật'; }
+  else if (updPhase === 'error') { desc.textContent = 'Chưa kiểm tra được — kiểm tra mạng rồi thử lại'; btn.textContent = 'Kiểm tra cập nhật'; }
+  else { desc.textContent = 'Phiên bản hiện tại: v' + CUR_VER; btn.textContent = 'Kiểm tra cập nhật'; }
+}
+$('#set-update-btn').addEventListener('click', async () => {
+  if (updPhase === 'available') { await window.api.downloadUpdate(); return; }
+  if (updPhase === 'downloaded') { await window.api.installUpdate(); return; }
+  updPhase = 'checking'; renderUpdate();
+  await window.api.checkUpdate();
+});
+window.api.onUpdateStatus((s) => {
+  if (!s) return;
+  updPhase = s.phase || 'idle'; updVer = s.version || ''; updPct = s.percent || 0;
+  renderUpdate();
+  if (updPhase === 'available' && !updToastShown) { updToastShown = true; toast('Đã có VidHoa bản mới v' + updVer + ' — vào Cài đặt để cập nhật', 6000); }
+  if (updPhase === 'downloaded') toast('Đã tải xong bản mới v' + updVer + ' — vào Cài đặt, bấm "Khởi động lại để cập nhật"', 6000);
+});
+renderUpdate();
+
 // ---------- Kho phim bộ Bilibili ----------
 let catType = 2, catPage = 1, catHasNext = false;
 async function loadCatalog(reset) {
