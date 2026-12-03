@@ -19,7 +19,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: VidHoa-mac
-          path: dist/*.dmg
+          path: |
+            dist/*.dmg
+            dist/latest-mac.yml
           if-no-files-found: error
   windows:
     runs-on: windows-latest
@@ -33,5 +35,8 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: VidHoa-windows
-          path: dist/*.exe
+          path: |
+            dist/*.exe
+            dist/latest.yml
+            dist/*.exe.blockmap
           if-no-files-found: error
