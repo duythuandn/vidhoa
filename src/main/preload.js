@@ -46,4 +46,8 @@ contextBridge.exposeInMainWorld('api', {
   ensureEngine: () => ipcRenderer.invoke('ensure-engine'),
   sendToDubai: (f) => ipcRenderer.invoke('send-to-dubai', f),
   onState: (cb) => ipcRenderer.on('state', (_e, s) => cb(s)),
+  checkUpdate: () => ipcRenderer.invoke('update-check'),
+  downloadUpdate: () => ipcRenderer.invoke('update-download'),
+  installUpdate: () => ipcRenderer.invoke('update-install'),
+  onUpdateStatus: (cb) => ipcRenderer.on('update-status', (_e, s) => cb(s)),
 });

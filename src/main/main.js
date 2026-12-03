@@ -779,6 +779,58 @@ ipcMain.handle('send-to-dubai', (_e, file) => {
   return dest;
 });
 
+// ---------- Cập nhật ----------
+// Windows: electron-updater tự tải bản mới + cài đè khi khởi động lại (bản đóng gói
+// kèm app-update.yml trỏ về GitHub Releases của repo). Mac: app chưa ký Apple nên
+// KHÔNG tự cài đè được — chỉ kiểm tra qua GitHub API rồi báo người dùng mở trang tải.
+const RELEASES_LATEST_API = 'https://api.github.com/repos/duythuandn/vidhoa/releases/latest';
+const RELEASES_PAGE = 'https://github.com/duythuandn/vidhoa/releases/latest';
+let updState = { phase: 'idle', version: '', percent: 0 };
+function pushUpdate() { try { if (win && !win.isDestroyed() && win.webContents && !win.webContents.isDestroyed()) win.webContents.send('update-status', updState); } catch (_) {} }
+function setUpd(patch) { updState = { ...updState, ...patch }; pushUpdate(); }
+function cmpVer(a, b) { const pa = String(a).split('.').map((n) => parseInt(n, 10) || 0); const pb = String(b).split('.').map((n) => parseInt(n, 10) || 0); for (let i = 0; i < 3; i++) { if (pa[i] !== pb[i]) return pa[i] - pb[i]; } return 0; }
+let autoUpdater = null;
+if (process.platform === 'win32') {
+  try {
+    autoUpdater = require('electron-updater').autoUpdater;
+    autoUpdater.autoDownload = false;
+    autoUpdater.autoInstallOnAppQuit = false;
+    autoUpdater.on('update-available', (info) => setUpd({ phase: 'available', version: (info && info.version) || '' }));
+    autoUpdater.on('update-not-available', () => setUpd({ phase: 'none', version: '' }));
+    autoUpdater.on('download-progress', (p) => setUpd({ phase: 'downloading', percent: Math.round((p && p.percent) || 0) }));
+    autoUpdater.on('update-downloaded', (info) => setUpd({ phase: 'downloaded', version: (info && info.version) || updState.version }));
+    autoUpdater.on('error', (e) => { grabLog({ kind: 'update-error', msg: e && e.message ? e.message : String(e) }); setUpd({ phase: 'error' }); });
+  } catch (e) { autoUpdater = null; }
+}
+async function checkUpdate() {
+  if (!app.isPackaged) { setUpd({ phase: 'none' }); return updState; }
+  if (process.platform === 'darwin') {
+    try {
+      const r = await fetch(RELEASES_LATEST_API, { headers: { 'User-Agent': 'VidHoa' }, signal: AbortSignal.timeout(15000) });
+      const j = await r.json().catch(() => null);
+      const latest = j && j.tag_name ? String(j.tag_name).replace(/^v/, '') : '';
+      if (latest && cmpVer(latest, app.getVersion()) > 0) setUpd({ phase: 'available', version: latest });
+      else setUpd({ phase: 'none', version: '' });
+    } catch (e) { grabLog({ kind: 'update-error', msg: e.message }); setUpd({ phase: 'error' }); }
+    return updState;
+  }
+  if (autoUpdater) {
+    setUpd({ phase: 'checking' });
+    try { await autoUpdater.checkForUpdates(); } catch (e) { grabLog({ kind: 'update-error', msg: e && e.message ? e.message : String(e) }); setUpd({ phase: 'error' }); }
+  } else setUpd({ phase: 'none' });
+  return updState;
+}
+ipcMain.handle('update-check', () => checkUpdate());
+ipcMain.handle('update-download', async () => {
+  if (process.platform === 'darwin') { shell.openExternal(RELEASES_PAGE); return true; }
+  if (autoUpdater) {
+    setUpd({ phase: 'downloading', percent: 0 });
+    try { await autoUpdater.downloadUpdate(); } catch (e) { grabLog({ kind: 'update-error', msg: e && e.message ? e.message : String(e) }); setUpd({ phase: 'error' }); }
+  }
+  return true;
+});
+ipcMain.handle('update-install', () => { if (autoUpdater && updState.phase === 'downloaded') autoUpdater.quitAndInstall(); return true; });
+
 // ---------- Cửa sổ ----------
 function createWindow() {
   win = new BrowserWindow({
@@ -825,6 +877,7 @@ app.whenReady().then(() => {
   );
   fs.mkdirSync(settings().downloadDir, { recursive: true });
   createWindow();
+  setTimeout(() => { checkUpdate(); }, 8000); // tự kiểm tra bản mới sau khi app mở ổn định
   backfillThumbs(); // cắt ảnh bìa cho các video đã tải từ trước mà chưa có hình
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
 });
