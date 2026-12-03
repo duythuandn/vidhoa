@@ -951,7 +951,8 @@ async function hgDownloadEpisode(seriesId, ep, seriesTitle, cover, quiet, prot) 
     if (!quiet) toast('Đang lấy luồng ' + ep.title + '…');
     const r = await window.api.hongguoResolve(seriesId, ep.n);
     await window.api.enqueue({ url: ep.playerUrl, platform: 'hongguo', title: seriesTitle + ' — ' + ep.title, thumbnail: cover || '', quality: 1080, directUrl: r.url, audioUrl: r.audioUrl || undefined, decKey: r.decKey || undefined, ua: r.ua || undefined, minDur: 25, id: 'hongguo-' + seriesId + '-' + ep.n });
-    toast('Đã thêm ' + ep.title + ' vào hàng đợi tải');
+    if (r.capped) toast('Đã thêm ' + ep.title + ' vào hàng đợi — nguồn chỉ có tối đa ' + (r.definition || (r.height + 'p')) + ', đang tải bản ' + (r.definition || (r.height + 'p')), 5600);
+    else toast('Đã thêm ' + ep.title + ' vào hàng đợi tải');
     return true;
   } catch (e) {
     try { window.api.grabLog({ kind: 'hg-api-fail', series: String(seriesId), ep: ep.n, msg: e.message }); } catch (_) {}
