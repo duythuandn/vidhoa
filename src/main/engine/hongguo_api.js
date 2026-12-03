@@ -705,17 +705,41 @@ function playbackRoutes(p, episodeId) {
   }
   return routes;
 }
+// Điểm của 1 mô hình phát để so các kênh với nhau: chiều cao của luồng mà
+// pickStream sẽ chọn, cộng điểm nền lớn khi mô hình có ít nhất 1 luồng KHÔNG
+// phải bytevc2 (bytevc2 là codec riêng của ByteDance, ffmpeg không giải mã
+// được — mô hình chỉ có bytevc2 dù 1080 vẫn thua mô hình có 720 giải mã được).
+function routeScoreOf(pb) {
+  const streams = (pb && pb.streams) || [];
+  if (!streams.length) return 0;
+  const st = pickStream(streams);
+  const h = (st && st.height) || 0;
+  const decodable = streams.some((s) => !/bytevc2/i.test(s.codec || ''));
+  return (decodable ? 100000 : 0) + h;
+}
+// Trần phân giải đã biết theo từng bộ: khi 1 bộ từng quét đủ mọi kênh mà trần
+// vẫn dưới 1080, các tập sau của CHÍNH bộ đó gặp kênh trả đúng trần là chốt
+// luôn — khỏi đốt quota khách quét lại vô ích. Bộ khác không dùng chung trần.
+const cappedBestBySeries = new Map();
 // Quét route theo kỷ luật: route rỗng -> chờ 250ms thử lại đúng route đó 1 lần rồi
 // mới sang route kế; lỗi cứng (HTTP 403/429, mã nghiệp vụ) thì DỪNG ngay, không nã
-// tiếp. Trả { pb, route } hoặc ném lỗi rỗng tổng hợp.
-async function scanPlaybackRoutes(p, episodeId) {
+// tiếp. Route đầu tiên trả được mà mô hình chưa tới 1080 thì KHÔNG chốt ngay:
+// quét tiếp các route còn lại và giữ mô hình có phân giải cao nhất; route nào đủ
+// 1080 thì chốt luôn. Mọi route đều rỗng mới ném lỗi rỗng tổng hợp.
+async function scanPlaybackRoutes(p, episodeId, seriesId) {
   let lastErr = null;
+  let best = null;
+  let bestRoute = '';
+  const knownCap = seriesId ? (cappedBestBySeries.get(String(seriesId)) || 0) : 0;
   for (const [name, fn] of playbackRoutes(p, episodeId)) {
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         const pb = await fn();
-        lastGoodRoute = name;
-        return { pb, route: name };
+        const sc = routeScoreOf(pb);
+        if (!best || sc > routeScoreOf(best)) { best = pb; bestRoute = name; }
+        if (sc >= 100000 + 1080) { lastGoodRoute = name; return { pb, route: name }; }
+        if (knownCap && sc >= knownCap) { lastGoodRoute = name; return { pb, route: name }; }
+        break; // route này đã trả được (dù chưa cao) -> sang route kế tìm mức cao hơn
       } catch (e) {
         lastErr = e;
         if (!e.emptyBody) throw e;
@@ -724,12 +748,22 @@ async function scanPlaybackRoutes(p, episodeId) {
       }
     }
   }
+  if (best) {
+    lastGoodRoute = bestRoute;
+    if (seriesId) {
+      if (cappedBestBySeries.size > 50) cappedBestBySeries.clear();
+      cappedBestBySeries.set(String(seriesId), routeScoreOf(best));
+    }
+    return { pb: best, route: bestRoute };
+  }
   const err = new Error('Mọi kênh phát đều trả rỗng cho thiết bị khách');
   err.emptyBody = true;
   err.cause = lastErr;
   throw err;
 }
-// Lấy luồng tải của 1 tập: { url, audioUrl, decKey, duration, definition, codec, protected }.
+// Lấy luồng tải của 1 tập: { url, audioUrl, decKey, duration, definition, codec, protected, height, capped }.
+// capped = true khi mọi kênh đều không có mức 1080 cho tập này — renderer dùng để
+// báo rõ cho người dùng là đang tải bản thấp hơn vì nguồn chỉ có tới đó.
 // decKey có giá trị khi luồng bị mã hoá CENC — main dùng nó để giải mã ngay trong lúc tải.
 async function getEpisodeStream(seriesId, epN) {
   const detail = await getSeriesEpisodes(seriesId);
@@ -741,7 +775,7 @@ async function getEpisodeStream(seriesId, epN) {
   lastStreamAt = Date.now();
   let p = await ensureDevice();
   let got = null;
-  try { got = await scanPlaybackRoutes(p, ep.id); }
+  try { got = await scanPlaybackRoutes(p, ep.id, seriesId); }
   catch (e) {
     if (!e.emptyBody) throw e;
     // 7 route API rỗng -> kênh SDK (lõi vân tay thật + SDI token), đường cứu đã thực
@@ -754,8 +788,17 @@ async function getEpisodeStream(seriesId, epN) {
       if (Date.now() - lastRotateAt < 30000) throw new Error('Cả 7 kênh phát đều không trả dữ liệu cho thiết bị khách; kênh SDK: ' + sdkErr.message);
       logFn({ kind: 'hg-api-rotate-once' });
       p = await rotateDeviceOnce();
-      got = await scanPlaybackRoutes(p, ep.id).catch((e2) => { throw new Error('Cả 7 kênh phát đều không trả dữ liệu, kể cả sau khi đổi danh tính khách 1 lần (' + e2.message + '); kênh SDK: ' + sdkErr.message); });
+      got = await scanPlaybackRoutes(p, ep.id, seriesId).catch((e2) => { throw new Error('Cả 7 kênh phát đều không trả dữ liệu, kể cả sau khi đổi danh tính khách 1 lần (' + e2.message + '); kênh SDK: ' + sdkErr.message); });
     }
+  }
+  // Kênh SDK là "cửa" cuối: các route API đã trả được nhưng mô hình tốt nhất vẫn
+  // dưới 1080 thì hỏi thêm kênh SDK — nó trả mô hình cao hơn thì lấy, lỗi thì giữ
+  // nguyên kết quả API (không vì tìm mức cao hơn mà làm hỏng lượt tải).
+  if (got.route !== 'sdk' && routeScoreOf(got.pb) < 100000 + 1080) {
+    try {
+      const sdkPb = await fetchViaSdk(ep.id);
+      if (sdkPb && routeScoreOf(sdkPb) > routeScoreOf(got.pb)) got = { pb: sdkPb, route: 'sdk' };
+    } catch (e) { logFn({ kind: 'hg-api-sdk-upgrade-fail', msg: e.message }); }
   }
   const pb = got.pb; const route = got.route;
   logFn({ kind: 'hg-api-playback', route, series: String(seriesId), ep: epN });
@@ -766,7 +809,7 @@ async function getEpisodeStream(seriesId, epN) {
   }
   if (st.protected && !decKey) throw new Error('Tập này bị mã hoá mà app không suy được khoá giải mã');
   logFn({ kind: 'hg-api-stream', series: String(seriesId), ep: epN, def: st.definition, codec: st.codec, prot: !!st.protected, key: decKey ? 'yes' : 'no' });
-  return { url: st.url, audioUrl: pb.audioUrl || '', decKey, ua: pb.ua || '', duration: pb.duration || ep.duration || 0, definition: st.definition, codec: st.codec, protected: !!st.protected };
+  return { url: st.url, audioUrl: pb.audioUrl || '', decKey, ua: pb.ua || '', duration: pb.duration || ep.duration || 0, definition: st.definition, codec: st.codec, protected: !!st.protected, height: st.height || 0, capped: !!(st.height && st.height < 1080) };
 }
 
 module.exports = { init, getSeriesEpisodes, getEpisodeStream, deriveKey, newMedusaV5Input, assembleMedusaV5 };
