@@ -464,6 +464,12 @@ async function runJob(job) {
       });
       file = await ensurePlayable(file, job);
     }
+    // Chuẩn hoá codec cho MỌI đường tải (trước đây chỉ đường yt-dlp): file Hồng Quả
+    // 1080p là bytevc1 — codec riêng của ByteDance, Windows Media Player và nhiều
+    // trình phát phổ thông không mở được (dính thật trên VPS tối 07/12/2026: tải xong
+    // mà WMP báo không phát được). ensurePlayable tự đo codec: chuẩn H.264/AAC thì
+    // giữ nguyên, lệch mới chuyển mã; lỗi chuyển mã thì giữ file gốc, không mất tải.
+    if (file && fs.existsSync(file)) file = await ensurePlayable(file, job);
     if (!file || !fs.existsSync(file)) throw new Error('Tải xong nhưng không tìm thấy file kết quả — hãy thử tải lại');
     // Báo chất lượng đồng bộ mọi nguồn (trước đây chỉ Hongguo báo lúc lấy luồng):
     // đo cạnh ngắn của file thật — thấp hơn mức đã chọn thì ghi chú vào hàng đợi +
