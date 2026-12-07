@@ -896,6 +896,9 @@ app.whenReady().then(() => {
   fs.mkdirSync(settings().downloadDir, { recursive: true });
   createWindow();
   setTimeout(() => { checkUpdate(); }, 8000); // tự kiểm tra bản mới sau khi app mở ổn định
+  // Kiểm tra lại mỗi 6 giờ khi app còn mở: trước đây chỉ kiểm tra đúng 1 lần lúc mở app,
+  // ai treo app từ trước giờ phát hành thì không bao giờ thấy báo bản mới (phải tự vào Cài đặt bấm kiểm tra).
+  setInterval(() => { if (updState.phase !== 'downloading' && updState.phase !== 'downloaded') checkUpdate(); }, 6 * 60 * 60 * 1000);
   backfillThumbs(); // cắt ảnh bìa cho các video đã tải từ trước mà chưa có hình
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
 });
