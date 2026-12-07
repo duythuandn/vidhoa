@@ -350,8 +350,22 @@ function decryptFile(file, decKey, referer) {
   });
 }
 
+// Đảm bảo có ffmpeg TRƯỚC khi bất kỳ bước ghép/giải mã nào chạy. Đường yt-dlp tự lo
+// (ensureFfmpeg trong ytdlp.download) nhưng các đường tải trực tiếp (Hồng Quả giải mã
+// CENC, ghép hình/tiếng rời, tải playlist...) gọi spawn(ffmpegPath()) thẳng — máy
+// Windows trắng chưa có ffmpeg là chết "spawn ffmpeg ENOENT" ở bước cuối dù file đã
+// tải đủ 100% (dính thật trên VPS tối 07/12/2026; Mac không bị vì có Homebrew ffmpeg).
+// Gọi qua promise dùng chung để nhiều job chạy song song cũng chỉ tải ffmpeg 1 lần.
+// ensureFfmpeg không ném lỗi: tải hỏng thì trả đường dẫn hệ thống như cũ.
+let ffmpegReadyPromise = null;
+function ensureFfmpegOnce() {
+  if (!ffmpegReadyPromise) ffmpegReadyPromise = ytdlp.ensureFfmpeg((m) => grabLog({ kind: 'ffmpeg-ensure', msg: m }));
+  return ffmpegReadyPromise;
+}
+
 async function runJob(job) {
   job.status = 'downloading'; job.error = ''; pushState();
+  await ensureFfmpegOnce();
   const s = settings();
   const outDir = s.downloadDir;
   const common = job.cookiesFile ? { cookiesFile: job.cookiesFile } : { cookiesFromBrowser: s.cookiesFromBrowser || undefined };
