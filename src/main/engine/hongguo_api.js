@@ -666,8 +666,16 @@ function sdkHelperPath() {
   return '';
 }
 async function fetchViaSdk(episodeId) {
-  const exe = sdkHelperPath();
-  if (!exe) { const e = new Error('Chưa có helper SDK trên máy này'); e.sdkUnavailable = true; throw e; }
+  // Kênh JS thuần là đường chính (mọi nền tảng, không cần file phụ); helper
+  // nhị phân chỉ còn là đường dự phòng trên máy nào còn có nó (Mac cũ).
+  try { return await fetchViaSdkJs(episodeId); } catch (jsErr) {
+    logFn({ kind: 'hg-sdk-js-fail', ep: String(episodeId), err: String((jsErr && jsErr.message) || jsErr).slice(0, 160) });
+    const exe = process.env.VIDHOA_SDK_FORCE_JS ? '' : sdkHelperPath();
+    if (!exe) throw jsErr;
+    try { return await fetchViaSdkBinary(exe, episodeId); } catch (_) { throw jsErr; }
+  }
+}
+async function fetchViaSdkBinary(exe, episodeId) {
   const cacheDir = path.join(dataBaseDir || os.tmpdir(), 'hongguo-sdk-cache');
   fs.mkdirSync(cacheDir, { recursive: true });
   const stdout = await new Promise((resolve, reject) => {
@@ -685,6 +693,756 @@ async function fetchViaSdk(episodeId) {
   // file (thiếu/sai là HTTP 403), phải truyền theo luồng xuống tận bước tải.
   pb.ua = typeof payload.userAgent === 'string' ? payload.userAgent : '';
   return pb;
+}
+
+// ---------- kênh SDK bằng JS thuần (dùng khi máy không có helper nhị phân) ----------
+// Cùng một luồng giao thức mà helper hongguo-sdk-playback thực thi, cài lại
+// bằng JS trên nền các nguyên liệu ký đã có trong file này: đăng ký thiết bị
+// khách (kèm cookie đăng ký) -> vật liệu SDK nhúng sẵn trong file -> đổi SDI
+// token qua cổng metasec -> xin phát trên sinfonlineb với token trong medusa.
+// Điểm khác duy nhất so với helper: proof trường 13 chỉ tính được biến thể
+// 5/12 nên ta dời _rticket từng mili-giây cho tới khi rơi vào biến thể tính
+// được — cùng mẹo các route API V5 đang dùng (signV5WithPairs).
+const SDK_APK_URL = 'https://lf9-apk.ugapk.cn/package/apk/novelread/12267_74532/novelread_69321526a_v12267_74532_46e0_1794485793.apk?v=1794485793';
+const SDK_APK_SIZE = 156400488;
+const SDK_PARTS = {
+  image: { start: 115882007, size: 1497823, packedSha: '3839797f0a1e0ef6c604d639d0054a527b99ed1fa6aa9ecd2e80a9d87c8d133f', outSize: 4501136, sha: 'c6831ab265a0cb76dacfa3b7041e9ea0f706490106a74e12f39058671cc14fe3' },
+  config: { start: 68002997, size: 3914490, packedSha: 'e7c9cc2356ed194f4971c9f45687425d8dd7a2c445266a5a6f4fc3947417872d', outSize: 304, sha: '584a01183f1e6783326bff49d4f1319f33fcce678afb93ca0dc8b60a56b65855', dexSize: 10367780, cutAt: 1918408 },
+};
+const SDK_VERSION_STR = 'v04.10.03-ml-android';
+const SDK_CODE_NUM = 0x040a0300;
+const SDK_LICENSE = '646637794';
+const SDK_GET_TOKEN_URL = 'https://mssdk.zijieapi.com/sdi/get_token';
+const SDK_PLAYBACK_URL = 'https://api5-normal-sinfonlineb.fqnovel.com/novel/player/multi_video_model/player/v1';
+const sha256Hex = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
+const sha1Raw = (buf) => crypto.createHash('sha1').update(buf).digest();
+function sdkPyQuote(s) {
+  return encodeURIComponent(String(s)).replace(/!/g, '%21').replace(/'/g, '%27').replace(/\(/g, '%28').replace(/\)/g, '%29');
+}
+function sdkUrlEncode(pairs) { return pairs.map(([k, v]) => sdkPyQuote(k) + '=' + sdkPyQuote(v)).join('&'); }
+// --- protobuf: ghi theo đúng ngữ nghĩa bản tham chiếu (số nguyên là varint
+// thô — người gọi tự zigzag; chuỗi/byte rỗng bị bỏ qua) ---
+function sdkField(tag, v) {
+  if (typeof v === 'number' || typeof v === 'bigint') return pbVarint(tag, v);
+  if (typeof v === 'string') { if (!v) return null; return pbString(tag, v); }
+  if (Buffer.isBuffer(v)) { if (!v.length) return null; return pbBytes(tag, v); }
+  if (v && typeof v === 'object' && typeof v.f === 'number') {
+    const b = Buffer.alloc(4); b.writeFloatLE(v.f);
+    return Buffer.concat([protoKey(tag, 5), b]);
+  }
+  throw new Error('sdkField: kiểu không hỗ trợ');
+}
+function sdkMsg(fields) {
+  const parts = [];
+  for (const [tag, v] of fields) { const f = sdkField(tag, v); if (f) parts.push(f); }
+  return Buffer.concat(parts);
+}
+function sdkWireParse(data, limit) {
+  const max = limit || 131072;
+  if (!Buffer.isBuffer(data) || data.length > max) throw new Error('sdk-wire: dữ liệu quá cỡ');
+  const rows = [];
+  let cur = 0;
+  const readVar = () => {
+    let result = 0n; let shift = 0n;
+    for (let i = 0; i < 10; i++) {
+      if (cur >= data.length) throw new Error('sdk-wire: varint cụt');
+      const byte = data[cur++];
+      if (i === 9 && byte > 1) throw new Error('sdk-wire: varint tràn');
+      result |= BigInt(byte & 127) << shift; shift += 7n;
+      if (byte < 128) return result;
+    }
+    throw new Error('sdk-wire: varint hỏng');
+  };
+  while (cur < data.length) {
+    const tag = readVar();
+    const number = Number(tag >> 3n); const wire = Number(tag & 7n);
+    if (number < 1 || number >= (1 << 29)) throw new Error('sdk-wire: trường lạ');
+    let value;
+    if (wire === 0) value = readVar();
+    else if (wire === 1) { if (data.length - cur < 8) throw new Error('sdk-wire: cụt 64-bit'); value = data.subarray(cur, cur + 8); cur += 8; }
+    else if (wire === 2) { const size = Number(readVar()); if (size > data.length - cur) throw new Error('sdk-wire: cụt bytes'); value = data.subarray(cur, cur + size); cur += size; }
+    else if (wire === 5) { if (data.length - cur < 4) throw new Error('sdk-wire: cụt 32-bit'); value = data.subarray(cur, cur + 4); cur += 4; }
+    else throw new Error('sdk-wire: wire type lạ');
+    rows.push([number, wire, value]);
+    if (rows.length > 512) throw new Error('sdk-wire: quá nhiều trường');
+  }
+  return rows;
+}
+const zigzagN = (v) => { const b = BigInt(v); return (b << 1n) ^ (b >> 63n); };
+// --- RC4 thuần (cho giải mã cấu hình SDK) ---
+function sdkRc4(key, data) {
+  const s = new Array(256); for (let i = 0; i < 256; i++) s[i] = i;
+  let j = 0;
+  for (let i = 0; i < 256; i++) { j = (j + s[i] + key[i % key.length]) & 255; const t = s[i]; s[i] = s[j]; s[j] = t; }
+  const out = Buffer.alloc(data.length);
+  let a = 0; let b = 0;
+  for (let n = 0; n < data.length; n++) {
+    a = (a + 1) & 255; b = (b + s[a]) & 255;
+    const t = s[a]; s[a] = s[b]; s[b] = t;
+    out[n] = data[n] ^ s[(s[a] + s[b]) & 255];
+  }
+  return out;
+}
+// --- CRC-16 đúng họ binascii.crc_hqx (đa thức 0x1021, MSB trước) ---
+function sdkCrc16(data, init) {
+  let crc = (init || 0) & 0xffff;
+  for (let i = 0; i < data.length; i++) {
+    crc ^= data[i] << 8;
+    for (let k = 0; k < 8; k++) crc = ((crc & 0x8000) ? ((crc << 1) ^ 0x1021) : (crc << 1)) & 0xffff;
+  }
+  return crc;
+}
+// --- XTEA dạng chuỗi CBC của codec SDI ---
+function sdkXteaChain(data, key, nonce, decrypt) {
+  if (!data.length || data.length % 8) throw new Error('sdk-xtea: khối không chẵn 8');
+  const kw = [key.readUInt32BE(0), key.readUInt32BE(4), key.readUInt32BE(8), key.readUInt32BE(12)];
+  const cycles = 32 + 8 * (nonce.readUInt32LE(0) % 5);
+  let previous = Buffer.concat([nonce, le32(0x20200427)]);
+  const out = Buffer.alloc(data.length);
+  for (let off = 0; off < data.length; off += 8) {
+    const source = data.subarray(off, off + 8);
+    let block;
+    if (decrypt) block = Buffer.from(source);
+    else { block = Buffer.alloc(8); for (let i = 0; i < 8; i++) block[i] = source[i] ^ previous[i]; }
+    const words = [block.readUInt32BE(0), block.readUInt32BE(4)];
+    if (!decrypt) {
+      for (let s = 0; s < cycles * 2; s++) {
+        const target = s & 1;
+        const total = (Math.floor((s + 1) / 2) * 0x9e3779b9) % 4294967296;
+        const other = words[1 - target];
+        const a = (((other << 4) ^ (other >>> 5)) + other) >>> 0;
+        const mix = (a ^ ((total + kw[(total >>> (11 * target)) & 3]) % 4294967296)) >>> 0;
+        words[target] = (words[target] + mix) >>> 0;
+      }
+    } else {
+      for (let s = cycles * 2 - 1; s >= 0; s--) {
+        const target = s & 1;
+        const total = (Math.floor((s + 1) / 2) * 0x9e3779b9) % 4294967296;
+        const other = words[1 - target];
+        const a = (((other << 4) ^ (other >>> 5)) + other) >>> 0;
+        const mix = (a ^ ((total + kw[(total >>> (11 * target)) & 3]) % 4294967296)) >>> 0;
+        words[target] = (words[target] - mix) >>> 0;
+      }
+    }
+    const transformed = Buffer.alloc(8);
+    transformed.writeUInt32BE(words[0], 0); transformed.writeUInt32BE(words[1], 4);
+    if (decrypt) {
+      for (let i = 0; i < 8; i++) out[off + i] = transformed[i] ^ previous[i];
+      previous = Buffer.from(source);
+    } else {
+      transformed.copy(out, off);
+      previous = transformed;
+    }
+  }
+  return out;
+}
+function sdkSdiEncrypt(plaintext, common, inner, nonce, entropyByte) {
+  const compressed0 = zlib.deflateSync(plaintext);
+  const compressed = Buffer.concat([Buffer.from([0x78, 0x01]), compressed0.subarray(2)]);
+  const container = Buffer.concat([le32(plaintext.length), compressed]);
+  const extra = (8 - (container.length % 8)) % 8;
+  const position = 1 + (((extra - 1) % 4) + 4) % 4;
+  const frame = Buffer.alloc(container.length + 8 + extra);
+  frame[0] = (entropyByte & 0xf8) | extra;
+  container.copy(frame, position);
+  const crcOffset = position >= 3 ? 1 : position + container.length;
+  frame.writeUInt16BE(sdkCrc16(container, 0), crcOffset);
+  const encrypted = sdkXteaChain(frame, inner, nonce, false);
+  const wrapped = Buffer.concat([Buffer.from([encrypted[0] ^ 3]), encrypted, nonce]);
+  const padLen = 16 - (wrapped.length % 16);
+  const padded = Buffer.concat([wrapped, Buffer.alloc(padLen, padLen)]);
+  const cipher = crypto.createCipheriv('aes-128-cbc', common.subarray(0, 16), common.subarray(16, 32));
+  cipher.setAutoPadding(false);
+  return Buffer.concat([cipher.update(padded), cipher.final()]);
+}
+function sdkSdiDecrypt(ciphertext, common, inner, isResponse) {
+  if (!ciphertext.length || ciphertext.length % 16) throw new Error('sdk-sdi: bản mã lẻ');
+  const decipher = crypto.createDecipheriv('aes-128-cbc', common.subarray(0, 16), common.subarray(16, 32));
+  decipher.setAutoPadding(false);
+  const padded = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+  const padLen = padded[padded.length - 1];
+  if (padLen < 1 || padLen > 16) throw new Error('sdk-sdi: đệm hỏng');
+  const wrapped = padded.subarray(0, padded.length - padLen);
+  if (wrapped.length < 13 || (wrapped.length - 5) % 8 || (wrapped[0] ^ wrapped[1]) !== 3) throw new Error('sdk-sdi: khung ngoài hỏng');
+  const frame = sdkXteaChain(wrapped.subarray(1, wrapped.length - 4), inner, wrapped.subarray(wrapped.length - 4), true);
+  const extra = frame[0] & 7;
+  const length = frame.length - 8 - extra;
+  const position = 1 + (((extra - 1) % 4) + 4) % 4;
+  if (length < 4) throw new Error('sdk-sdi: khung trong hỏng');
+  const container = frame.subarray(position, position + length);
+  if (!isResponse) {
+    const crcOffset = position >= 3 ? 1 : position + length;
+    if (frame.readUInt16BE(crcOffset) !== sdkCrc16(container, 0)) throw new Error('sdk-sdi: CRC lệch');
+  }
+  const expectedSize = container.readUInt32LE(0);
+  if (expectedSize > 65536) throw new Error('sdk-sdi: đáp quá lớn');
+  const value = zlib.inflateSync(container.subarray(4));
+  if (value.length !== expectedSize) throw new Error('sdk-sdi: cỡ giải nén lệch');
+  return value;
+}
+function sdkExchangeRequest(plaintext, milliseconds, common, inner) {
+  const ciphertext = sdkSdiEncrypt(plaintext, common, inner, crypto.randomBytes(4), crypto.randomBytes(1)[0]);
+  return sdkMsg([[1, zigzagN(0x20200422)], [2, 2], [3, 2], [4, ciphertext], [5, zigzagN(milliseconds)]]);
+}
+function sdkExchangeResponse(packet, common, inner) {
+  const fields = {};
+  for (const [number, wire, value] of sdkWireParse(packet, 131072 * 2)) {
+    if (number === 1 || number === 2) {
+      if (wire !== 0) throw new Error('sdk-exchange: header hỏng');
+      if (number in fields && fields[number] !== value) throw new Error('sdk-exchange: header trùng');
+    } else if (number === 3) {
+      if (wire !== 0) throw new Error('sdk-exchange: status hỏng');
+    } else if (number === 6) {
+      if (wire !== 2 || number in fields) throw new Error('sdk-exchange: bản mã hỏng');
+    } else continue;
+    fields[number] = value;
+  }
+  if (fields[1] !== zigzagN(0x20120312) || fields[2] !== 2n) throw new Error('sdk-exchange: header lạ');
+  if (!(6 in fields)) {
+    if (3 in fields) { const code = fields[3]; throw new Error('sdk-exchange-refused:' + String((code >> 1n) ^ (-(code & 1n)))); }
+    throw new Error('sdk-exchange: thiếu bản mã');
+  }
+  const decoded = sdkSdiDecrypt(fields[6], common, inner, true);
+  const result = {};
+  for (const [number, wire, value] of sdkWireParse(decoded)) {
+    if (number !== 1 && number !== 2) continue;
+    if (number in result || wire !== (number === 1 ? 2 : 0)) throw new Error('sdk-exchange: trường phiên hỏng');
+    result[number] = value;
+  }
+  if (!(1 in result) || !(2 in result)) throw new Error('sdk-exchange: phiên thiếu');
+  const statusRaw = result[2];
+  const status = Number((statusRaw >> 1n) ^ (-(statusRaw & 1n)));
+  if (status !== 200 && status !== 202) throw new Error('sdk-session-status:' + status);
+  const token = result[1].toString('utf8');
+  if (!token || result[1].length > 256 || [...token].some((c) => c.charCodeAt(0) < 33 || c.charCodeAt(0) > 126)) throw new Error('sdk-exchange: token lạ');
+  return { token, status };
+}
+// --- tài nguyên SDK: tải 2 khoảng byte từ APK chính thức, ghim hash ---
+async function sdkHttpRange(url, start, end) {
+  let current = url;
+  for (let hop = 0; hop < 3; hop++) {
+    const resp = await fetch(current, { headers: { Range: 'bytes=' + start + '-' + end, 'Accept-Encoding': 'identity' }, redirect: 'manual', signal: AbortSignal.timeout(45000) });
+    if ([301, 302, 303, 307, 308].includes(resp.status)) {
+      const loc = resp.headers.get('location') || '';
+      const u = new URL(loc, current);
+      if (u.protocol !== 'https:' || !/(^|\.)(ugapk\.cn|jspcdn\.cn)$/.test(u.hostname)) throw new Error('sdk-assets: chuyển hướng lạ');
+      current = u.toString();
+      continue;
+    }
+    if (resp.status !== 206) throw new Error('sdk-assets: HTTP ' + resp.status);
+    const range = resp.headers.get('content-range') || '';
+    if (range !== 'bytes ' + start + '-' + end + '/' + SDK_APK_SIZE) throw new Error('sdk-assets: Content-Range lệch: ' + range);
+    return Buffer.from(await resp.arrayBuffer());
+  }
+  throw new Error('sdk-assets: quá nhiều chuyển hướng');
+}
+async function sdkDownloadPart(cacheDir, name, part, fileName) {
+  const target = path.join(cacheDir, fileName);
+  try {
+    const data = fs.readFileSync(target);
+    if (data.length === part.outSize && sha256Hex(data) === part.sha) return data;
+    throw new Error('sdk-assets: cache hỏng');
+  } catch (e) { if (e && /cache hỏng/.test(e.message)) throw e; }
+  const packed = await sdkHttpRange(SDK_APK_URL, part.start, part.start + part.size - 1);
+  if (packed.length !== part.size || sha256Hex(packed) !== part.packedSha) throw new Error('sdk-assets: gói tải về lệch hash');
+  let raw = zlib.inflateRawSync(packed);
+  if (part.dexSize) {
+    if (raw.length !== part.dexSize) throw new Error('sdk-assets: DEX lệch cỡ');
+    raw = raw.subarray(part.cutAt, part.cutAt + part.outSize);
+  }
+  if (raw.length !== part.outSize || sha256Hex(raw) !== part.sha) throw new Error('sdk-assets: dữ liệu giải nén lệch hash');
+  fs.mkdirSync(cacheDir, { recursive: true });
+  const tmp = target + '.tmp-' + process.pid;
+  fs.writeFileSync(tmp, raw);
+  fs.renameSync(tmp, target);
+  return Buffer.from(raw);
+}
+let sdkAssetsCache = null;
+async function sdkLoadAssets(cacheDir) {
+  if (sdkAssetsCache) return sdkAssetsCache;
+  const image = await sdkDownloadPart(cacheDir, 'image', SDK_PARTS.image, 'libmetasec_ml.so');
+  const config = await sdkDownloadPart(cacheDir, 'config', SDK_PARTS.config, 'sdk-app-config.encoded');
+  sdkAssetsCache = { image, config };
+  return sdkAssetsCache;
+}
+function sdkDecodeConfig(encoded) {
+  if (!Buffer.isBuffer(encoded) || encoded.length !== 304) throw new Error('sdk-config: sai cỡ');
+  const raw = Buffer.from(encoded.toString('ascii'), 'base64');
+  if (raw.length !== 228) throw new Error('sdk-config: khung lạ');
+  const nonce = raw.subarray(0, 4);
+  const wrapKey = md5raw(Buffer.concat([Buffer.from('8662', 'ascii'), nonce, Buffer.from('8662', 'ascii')]));
+  const decipher = crypto.createDecipheriv('aes-128-ecb', wrapKey, null);
+  decipher.setAutoPadding(false);
+  const padded = Buffer.concat([decipher.update(raw.subarray(4)), decipher.final()]);
+  const padLen = padded[padded.length - 1];
+  if (padLen < 1 || padLen > 16) throw new Error('sdk-config: đệm hỏng');
+  const plain = padded.subarray(0, padded.length - padLen);
+  if (plain.length < 9) throw new Error('sdk-config: lõi ngắn');
+  const head = plain.subarray(0, 4); const tail = plain.subarray(plain.length - 4);
+  let mask = 0;
+  for (const b of Buffer.concat([nonce, head, tail])) mask ^= b;
+  const streamKey = sha1Raw(Buffer.concat([head, Buffer.from('8662', 'ascii'), nonce]));
+  const payload = sdkRc4(streamKey, plain.subarray(4, plain.length - 4));
+  const message = Buffer.from([...payload].reverse().map((b) => b ^ mask));
+  const found = {};
+  for (const [number, wire, item] of sdkWireParse(message)) {
+    if (number !== 8) continue;
+    if (wire !== 2) throw new Error('sdk-config: entry hỏng');
+    const entry = {};
+    for (const [sub, subWire, value] of sdkWireParse(item)) {
+      if ((sub !== 1 && sub !== 2) || subWire !== 2 || sub in entry) throw new Error('sdk-config: entry lạ');
+      entry[sub] = value;
+    }
+    const name = entry[1] && entry[1].toString('utf8');
+    if (name !== 'sign_key' && name !== 'common_key') throw new Error('sdk-config: tên khoá lạ');
+    const key = Buffer.from(entry[2].toString('ascii'), 'base64');
+    if (key.length !== 32) throw new Error('sdk-config: khoá sai cỡ');
+    found[name] = key;
+  }
+  if (!found.sign_key || !found.common_key) throw new Error('sdk-config: thiếu khoá');
+  return { signKey: found.sign_key, commonKey: found.common_key };
+}
+function sdkReadImage(image) {
+  if (!Buffer.isBuffer(image) || image.length !== 4501136 || sha256Hex(image) !== SDK_PARTS.image.sha) throw new Error('sdk-image: ảnh không khớp');
+  const inner = Buffer.alloc(16);
+  image.copy(inner, 0, 0x66690, 0x66698);
+  for (let i = 0; i < 8; i++) inner[8 + i] = image[0x9d08c + i] ^ image[0x9d118 + i];
+  return {
+    frame: Buffer.from(image.subarray(0x665f0, 0x66600)),
+    subs: Buffer.from(image.subarray(0xffcf9, 0x1000f9)),
+    innerKey: inner,
+    sentinel: image.subarray(0x66c44, 0x66c4c).toString('ascii'),
+  };
+}
+// Vật liệu SDK nhúng sẵn: giải ra từ đúng 2 file đã ghim hash của SDK thật
+// (libmetasec_ml.so + sdk-app-config.encoded trong APK chính thức bản 74532,
+// kiểm chứng SHA-256 khớp tuyệt đối). Khung/bảng thế/sentinel vốn đã nằm trong
+// file này từ trước (PB_MAGIC / PLAYBACK_V5_SBOX / NOT_SET — kiểm chứng trùng
+// byte với thư viện thật); ở đây chỉ thêm 3 khoá còn thiếu. Nhúng sẵn thay vì
+// tải lúc chạy vì link APK gốc đã bị gỡ (404) chỉ sau vài tuần — để app phụ
+// thuộc vào nó là người dùng lại hỏng theo. sdkLoadAssets/sdkDecodeConfig/
+// sdkReadImage ở trên giữ lại làm đường đối chiếu khi cần trích lại vật liệu.
+const SDK_EMBEDDED = {
+  signKey: 'b23c2a470a20d105dc3f8c4438f8272ed46d6c89ffdcdedd5108698d26e9489d',
+  commonKey: '6fda42c82dc6084103cb078972edb06fa33ceb7a623b8a9d045c773a8602486c',
+  innerKey: '782399bdfacedead3230313030343034',
+};
+let sdkMaterialsCache = null;
+async function sdkMaterials(cacheDir) {
+  if (sdkMaterialsCache) return sdkMaterialsCache;
+  sdkMaterialsCache = {
+    keys: { signKey: Buffer.from(SDK_EMBEDDED.signKey, 'hex'), commonKey: Buffer.from(SDK_EMBEDDED.commonKey, 'hex') },
+    img: { frame: PB_MAGIC, subs: PLAYBACK_V5_SBOX, innerKey: Buffer.from(SDK_EMBEDDED.innerKey, 'hex'), sentinel: NOT_SET },
+  };
+  return sdkMaterialsCache;
+}
+// --- đăng ký thiết bị cho kênh SDK (hồ sơ riêng, có thu hoạch cookie) ---
+function ttDecrypt(buf) {
+  if (buf.length < 38 || buf[0] !== 0x74 || buf[1] !== 0x63 || buf[2] !== 0x05 || buf[3] !== 0x10) return buf;
+  const seed = buf.subarray(6, 38);
+  const prefixHash = crypto.createHash('sha512').update(seed).digest();
+  const keyIV = crypto.createHash('sha512').update(Buffer.concat([prefixHash, TT_CONSTANT])).digest();
+  const decipher = crypto.createDecipheriv('aes-128-cbc', keyIV.subarray(0, 16), keyIV.subarray(16, 32));
+  decipher.setAutoPadding(false);
+  const plain = Buffer.concat([decipher.update(buf.subarray(38)), decipher.final()]);
+  const padLen = plain[plain.length - 1];
+  if (padLen < 1 || padLen > 16 || plain.length <= 64 + padLen) throw new Error('tt-decrypt: khung hỏng');
+  const data = plain.subarray(64, plain.length - padLen);
+  const digest = crypto.createHash('sha512').update(data).digest();
+  if (!digest.equals(plain.subarray(0, 64))) throw new Error('tt-decrypt: hash lệch');
+  return Buffer.from(data);
+}
+function sdkBuildRegistration(nowMs) {
+  const cdid = uuidFrom(crypto.randomBytes(16));
+  const openudid = crypto.randomBytes(8).toString('hex');
+  const params = {
+    aid: '8662', app_name: 'novelread', channel: 'xiaomi_8662_64',
+    version_code: '73932', version_name: '7.3.9.32',
+    manifest_version_code: '73932', update_version_code: '73932',
+    device_platform: 'android', os: 'android', ssmix: 'a',
+    device_type: '23127PN0CC', device_brand: 'xiaomi', os_api: '34', os_version: '14',
+    resolution: '1200*2670', dpi: '460', ac: 'wifi', language: 'zh',
+    openudid, cdid, tt_data: 'a', _rticket: String(nowMs), ts: String(Math.floor(nowMs / 1000)),
+    package: 'com.phoenix.read', first_launch_timestamp: String(Math.floor(nowMs / 1000)),
+    last_deeplink_update_version_code: '0', cpu_support64: 'true', host_abi: 'arm64-v8a',
+    is_guest_mode: '0', app_type: 'normal', minor_status: '0', appTheme: 'light',
+    is_preinstall: '0', need_personal_recommend: '1', is_android_pad: '0',
+    is_android_fold: '0', md: '0', cronet_version: '8d40f833_2026-03-03',
+    ttnet_version: '4.2.243.31-douyin', use_store_region_cookie: '1',
+  };
+  const header = {
+    access: 'wifi', aid: 8662, app_version: '7.3.9.32', app_version_minor: '',
+    apk_first_install_time: nowMs, cdid, channel: params.channel,
+    clientudid: uuidFrom(crypto.randomBytes(16)), cpu_abi: 'arm64-v8a', density_dpi: 460,
+    device_brand: 'xiaomi', device_category: 'phone', device_manufacturer: 'Xiaomi',
+    device_model: 'Xiaomi 14', device_platform: 'android', display_density: 'xxhdpi',
+    display_name: '红果短剧', git_hash: 'fe95b95', guest_mode: 0, ipv6_list: [],
+    is_system_app: 0, language: 'zh', manifest_version_code: 73932,
+    not_request_sender: 0, oaid_may_support: true, openudid, os: 'Android',
+    os_api: 34, os_version: '14', package: 'com.phoenix.read', region: 'CN',
+    release_build: 'UKQ1.230804.001_1701234567', req_id: uuidFrom(crypto.randomBytes(16)),
+    resolution: '2670x1200', rom: 'hyperos', rom_version: 'OS1.0.32.0.UNCCNXM',
+    sdk_flavor: 'china', sdk_target_version: 29, sdk_version: '3.7.3-rc.116-douyin',
+    sig_hash: 'aea615ab910015038f73c47e45d21466', sim_serial_number: [],
+    timezone: 8, tz_name: 'Asia/Shanghai', tz_offset: 28800,
+    update_version_code: 73932, version_code: 73932,
+    custom: {
+      is_android_fold: 0, filter_warn: 0, is_android_pad: 0, client_ipv4: '0.0.0.0',
+      web_ua: 'Mozilla/5.0 (Linux; Android 14; Xiaomi 14 Build/UKQ1.230804.001; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/120.0.0.0 Mobile Safari/537.36',
+    },
+  };
+  const payload = JSON.stringify({ magic_tag: 'ss_app_log', header, _gen_time: nowMs });
+  const body = ttEncrypt(zlib.gzipSync(Buffer.from(payload, 'utf8')));
+  const sortedPairs = Object.keys(params).sort().map((k) => [k, params[k]]);
+  const url = 'https://log.snssdk.com/service/2/device_register/?' + sdkUrlEncode(sortedPairs);
+  const headers = {
+    'Content-Type': 'application/octet-stream;tt-data=a', 'Content-Encoding': 'gzip',
+    'Accept-Encoding': 'gzip',
+    'User-Agent': 'com.phoenix.read/73932 (Linux; U; Android 14; zh_CN; Xiaomi 14; Build/UKQ1.230804.001; Cronet/TTNetVersion:8d40f833 QuicVersion:462f352c 2026-08-31)',
+    Accept: 'application/json; charset=utf-8,application/x-protobuf',
+    'X-SS-STUB': md5raw(body).toString('hex').toUpperCase(), 'X-SS-DP': '8662',
+    'X-SS-REQ-TICKET': String(nowMs), 'X-Khronos': String(Math.floor(nowMs / 1000)),
+    'X-Argus': le32(Math.floor(nowMs / 1000)).toString('base64'),
+    'X-TT-Request-Tag': 't=0;n=1', 'Log-Encode-Type': 'gzip', 'Passport-SDK-Version': '60755',
+    'Passport-SDK-Settings': 'device_transfer_s_0,device_transfer_ab_1', 'Sdk-Version': '2',
+    lc: '102', 'X-TT-Store-Region': 'cn', 'X-TT-Store-Region-Src': 'did',
+    'X-VC-Bdturing-SDK-Version': '4.0.3.cn',
+  };
+  return { url, body, headers, params };
+}
+async function sdkRegister(cacheDir) {
+  const file = path.join(cacheDir, 'device.json');
+  try {
+    const value = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const params = value && value.params;
+    if (params && params.aid === '8662' && /^\d+$/.test(String(params.device_id || '')) && /^\d+$/.test(String(params.iid || ''))) {
+      return { params, cookies: value.cookies || {} };
+    }
+  } catch (_) {}
+  const { url, body, headers, params } = sdkBuildRegistration(Date.now());
+  const r = await httpRaw('POST', url, headers, body, 60000);
+  if (r.status !== 200) throw new Error('sdk-register: HTTP ' + r.status);
+  let env;
+  try {
+    const plain = ttDecrypt(r.body);
+    env = JSON.parse(zlib.gunzipSync(plain).toString('utf8'));
+  } catch (_) {
+    try { env = JSON.parse(r.body.toString('utf8')); } catch (e2) { throw new Error('sdk-register: đáp không đọc được'); }
+  }
+  const deviceId = String(env.device_id_str != null ? env.device_id_str : (env.device_id != null ? env.device_id : ''));
+  const iid = String(env.install_id_str != null ? env.install_id_str : (env.install_id != null ? env.install_id : ''));
+  if (!/^[1-9]\d{4,29}$/.test(deviceId) || !/^[1-9]\d{4,29}$/.test(iid)) throw new Error('sdk-register: không cấp mã thiết bị');
+  const cookies = {};
+  for (const name of ['odin_tt', 'ttreq', 'store-region', 'store-region-src']) {
+    if (r.cookies && typeof r.cookies[name] === 'string' && r.cookies[name]) cookies[name] = r.cookies[name];
+  }
+  const ctx = { params: { ...params, device_id: deviceId, iid }, cookies };
+  try {
+    fs.mkdirSync(cacheDir, { recursive: true });
+    const tmp = file + '.tmp-' + process.pid;
+    fs.writeFileSync(tmp, JSON.stringify(ctx), { mode: 0o600 });
+    fs.renameSync(tmp, file);
+  } catch (_) {}
+  logFn({ kind: 'hg-sdk-device', device: deviceId });
+  return ctx;
+}
+// --- ký V5 bằng vật liệu SDK ---
+function sdkGorgonFlags(queryStr, bodyBuf, seconds, flags) {
+  const queryMD5 = md5raw(Buffer.from(queryStr, 'utf8'));
+  const bodyMD5 = bodyBuf && bodyBuf.length ? md5raw(bodyBuf) : Buffer.alloc(16);
+  const input = Buffer.concat([queryMD5.subarray(0, 4), bodyMD5.subarray(0, 4), Buffer.alloc(4), le32(MEDUSA_SDK_CODE), be32(seconds)]);
+  const random = randU16();
+  const key = Buffer.from([0x4a, flags[0], 0x16, (random >>> 8) & 255, 0x47, 0x6c, flags[1], random & 255]);
+  const out = rc4Gorgon(input, key);
+  for (let i = 0; i < out.length; i++) {
+    const value = out[i];
+    const swapped = ((value >>> 4) | (value << 4)) & 0xff;
+    const next = i + 1 < out.length ? out[i + 1] : out[0];
+    out[i] = (0xff ^ (reverseBits((next ^ swapped) & 0xff) ^ 20)) & 0xff;
+  }
+  return Buffer.concat([Buffer.from([0x84, 0x04, random & 255, (random >>> 8) & 255, flags[0], flags[1]]), out]).toString('hex');
+}
+function sdkCompactCipher(data, key, iv, ts, subs) {
+  const word = ts & 3;
+  const box = subs.subarray(word * 256, (word + 1) * 256);
+  const initial = [0xbbb5de72, 0xd4638d5b, 0x92a5f73b, 0x89f8a1c9][word];
+  const con2 = [[2, 0, 3, 1], [1, 3, 2, 0], [3, 2, 1, 0], [2, 3, 1, 0]][word];
+  const order = [
+    [0, 9, 14, 15, 4, 13, 2, 7, 8, 1, 6, 3, 12, 5, 10, 11],
+    [0, 9, 14, 11, 4, 13, 2, 3, 8, 1, 6, 15, 12, 5, 10, 7],
+    [0, 9, 14, 3, 4, 13, 2, 15, 8, 1, 6, 11, 12, 5, 10, 7],
+    [0, 9, 14, 15, 4, 13, 2, 3, 8, 1, 6, 11, 12, 5, 10, 7],
+  ][word];
+  const keys = expandAESWith(key, initial, box);
+  const wire = [6, 5, 3, 4, 2, 7, 1, 0];
+  const compact = [1, 7, 3, 6, 2, 0, 4, 5];
+  const plain = Buffer.alloc(32);
+  for (let i = 0; i < 31; i++) for (let j = 0; j < 8; j++) {
+    const at = i * 8 + j;
+    if (at < data.length) plain[i] |= ((data[at] >> wire[j]) & 1) << compact[j];
+  }
+  plain[31] = 1;
+  const first = aesV3Block(box, con2, order, keys, xorBytes(plain.subarray(0, 16), iv));
+  const bits = Buffer.concat([first, aesV3Block(box, con2, order, keys, xorBytes(plain.subarray(16, 32), first))]);
+  const out = Buffer.from(data);
+  for (let i = 0; i < 31; i++) for (let j = 0; j < 8; j++) {
+    const at = i * 8 + j;
+    if (at < out.length) out[at] = (out[at] & ~(1 << wire[j])) | (((bits[i] >> compact[j]) & 1) << wire[j]);
+  }
+  return Buffer.concat([Buffer.from([bits[31]]), out]);
+}
+function sdkEnvelopeV5(message, queryDigest, proof, seconds, keyNonce, frameNonce, signKey, frame, prefix, subs) {
+  const { hash, seed } = keyHash(signKey, keyNonce);
+  const transformed = Buffer.concat([prefix, xmxor(message, hash)]);
+  transformed.reverse();
+  for (let i = 0; i < transformed.length; i++) transformed[i] ^= seed[(~i) & 3];
+  const check = u32(0x18000001 | ((queryDigest[0] & 63) << 14) | ((proof[0] & 63) << 8));
+  const packed = Buffer.concat([Buffer.from([0xca]), le32(frameNonce), le32(check), transformed, Buffer.from([(keyNonce >>> 16) & 255, (keyNonce >>> 24) & 255])]);
+  const key = md5raw(signKey.subarray(0, 16));
+  const iv = md5raw(signKey.subarray(16, 32));
+  const encrypted = sdkCompactCipher(packed, key, iv, seconds, subs);
+  const head = Buffer.alloc(20);
+  le32(u32(seconds ^ 5)).copy(head, 0);
+  for (let i = 0; i < 16; i++) head[4 + i] = frame[i] ^ ((seconds >>> ((i & 3) * 8)) & 255);
+  return Buffer.concat([head, Buffer.from([keyNonce & 255, (keyNonce >>> 8) & 255, 0, 1]), encrypted]).toString('base64');
+}
+let sdkLadonChecksumCache = null;
+function sdkLadonChecksum() {
+  if (sdkLadonChecksumCache !== null) return sdkLadonChecksumCache;
+  let crc = 0n;
+  for (const byte of Buffer.from(SDK_LICENSE, 'ascii')) {
+    crc ^= BigInt(byte);
+    for (let i = 0; i < 8; i++) crc = (crc & 1n) ? ((crc >> 1n) ^ 0x95ac9329ac4bc9b5n) : (crc >> 1n);
+  }
+  sdkLadonChecksumCache = crc;
+  return crc;
+}
+function sdkAdvanceLadon(previous, allocation, seconds) {
+  const mixed = (allocation ^ sdkLadonChecksum() ^ BigInt(seconds)) & ((1n << 64n) - 1n);
+  const rotated = rol64(mixed, 4);
+  return (previous ^ Number(rotated & 0xffffffffn)) >>> 0;
+}
+function sdkDeviceProof(params) {
+  const base = [
+    [1, 2], [2, 4], [3, '8662'], [4, params.device_id],
+    [5, 'Ai6svO3PyrwDOUSmO6ZcResxu'], [6, '!noperm!'], [7, 1777775], [8, 1777775],
+    [9, 6], [10, 1777775], [11, '!notset!'], [12, 'Asia/Shanghai,8'], [13, 'zh_CN'], [14, 8],
+    [16, { f: 255.24993896484375 }], [17, { f: 35.58599090576172 }], [18, { f: 3.467449188232422 }],
+    [19, { f: 3.467449188232422 }], [20, { f: 255.1754913330078 }], [21, { f: 42.17544174194336 }],
+    [22, '16'], [23, 82], [24, 72], [25, 3456776033270], [26, 3456776033270],
+    [27, 3456776033270], [28, 3456776033274], [29, 1], [30, '25053RT47C'], [31, 'Redmi'],
+    [32, '25053RT47C'], [33, '25053RT47C'], [34, 'Xiaomi'], [35, 'Redmi'], [36, 'Redmi'], [38, 62],
+  ];
+  const replacements = {
+    3: params.aid, 4: params.device_id, 5: params.cdid, 22: params.os_version,
+    30: params.device_type, 31: params.device_brand, 32: params.device_type, 33: params.device_type,
+    34: params.device_brand, 35: params.device_brand, 36: params.device_brand,
+  };
+  return sdkMsg(base.map(([tag, v]) => [tag, tag in replacements ? replacements[tag] : v]));
+}
+function sdkSignV5(ctx, mats, img, queryStr, bodyBuf, milliseconds, token, previousLadon, bootstrap) {
+  const params = ctx.params;
+  const seconds = Math.floor(milliseconds / 1000);
+  const queryDigest = sm3Sum(Buffer.from(queryStr, 'utf8'));
+  const bodyDigest = bodyBuf && bodyBuf.length ? md5raw(bodyBuf) : Buffer.alloc(16);
+  const proof = f13V5(queryDigest, bodyDigest, seconds);
+  if (!proof) return null; // biến thể proof chưa tính được — người gọi dời vé
+  const prefix = Buffer.alloc(8);
+  prefix.writeBigUInt64LE(BigInt(bootstrap ? 2 : 0x0504));
+  const counters = sdkMsg([[1, 2], [2, 1388734], [3, 1388734], [5, 1388734]]);
+  const environment = sdkMsg([
+    [1, 2], [6, 'v04.10.03.04-bugfix'], [7, (process.pid * 2) % 4294967296], [8, params.channel || ''],
+    [12, sdkDeviceProof(params)], [14, params.version_name], [15, 4228], [19, BigInt(milliseconds) * 2n],
+  ]);
+  const state = JSON.stringify({ cmr: 16777216, cmr2: 16777216, vpn: 0, kd: 0, dyn: '', do: 0, tk: token != null });
+  const nonce0 = randU32(); const keyNonce = randU32(); const frameNonce = randU32();
+  const message = sdkMsg([
+    [1, img.frame], [2, 10], [3, BigInt(nonce0) * 2n], [4, '8662'], [5, params.device_id],
+    [6, SDK_LICENSE], [7, params.version_name], [8, SDK_VERSION_STR], [9, SDK_CODE_NUM * 2],
+    [10, prefix], [12, seconds * 2], [13, proof], [14, queryDigest.subarray(0, 6)],
+    [15, counters], [16, token || ''], [17, seconds * 2], [20, 'none'], [21, 738],
+    [23, environment], [24, state],
+  ]);
+  const medusa = sdkEnvelopeV5(message, queryDigest, proof, seconds, keyNonce, frameNonce, mats.signKey, img.frame, prefix, img.subs);
+  const allocation = readLE64(crypto.randomBytes(8), 0) & ~15n;
+  const nextLadon = sdkAdvanceLadon(previousLadon, allocation, seconds);
+  const headers = {
+    'Content-Type': 'application/octet-stream', Accept: '*/*',
+    'X-TT-Request-Tag': 't=0;n=0', 'X-SS-DP': '8662', 'X-Khronos': String(seconds),
+    'X-Argus': le32(seconds).toString('base64'),
+    'X-Ladon': be32(nextLadon).toString('base64'),
+    'X-Gorgon': sdkGorgonFlags(queryStr, bodyBuf, seconds, prefix.subarray(0, 2)),
+    'X-Helios': xHelios(seconds, randU32()),
+    'X-Medusa': medusa,
+    'X-SS-STUB': md5raw(bodyBuf).toString('hex').toUpperCase(),
+    'X-VC-Bdturing-SDK-Version': '4.0.3.cn',
+    'X-TT-Trace-ID': '00-' + crypto.randomBytes(16).toString('hex') + '-' + crypto.randomBytes(8).toString('hex') + '-01',
+    'User-Agent': 'com.phoenix.read/74332 (Linux; U; Android ' + params.os_version + '; zh_CN; ' + params.device_type + '; Cronet/TTNetVersion:8d40f833_2026-03-03)',
+  };
+  const selected = { install_id: params.iid };
+  for (const name of ['odin_tt', 'ttreq', 'store-region']) {
+    const v = ctx.cookies && ctx.cookies[name];
+    if (typeof v === 'string' && v) selected[name] = v;
+  }
+  selected['store-region-src'] = 'did';
+  headers.Cookie = Object.keys(selected).map((k) => k + '=' + selected[k]).join('; ');
+  return { headers, nextLadon };
+}
+function sdkDevicePayload(params, sentinel, token) {
+  const stringIdx = [1, 19, 20, 23, 28, 31, 32, 38, 39, 50, 53, 93, 94, 95, 96, 109, 110, 111, 115, 135, 2000, 2001];
+  const numberIdx = [13, 29, 30, 36, 37, 41, 42, 43, 49, 51, 52, 56, 57, 58, 59, 60, 61, 62, 63, 64, 66, 67, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 113, 114, 116, 117, 118];
+  const values = new Map();
+  for (const i of stringIdx) values.set(i, sentinel);
+  for (const i of numberIdx) values.set(i, zigzagN(-999999));
+  for (const [idx, key] of [[2, 'device_brand'], [3, 'device_type'], [6, 'os_version'], [7, 'resolution'], [9, 'rom_version']]) {
+    values.set(idx, params[key] || sentinel);
+  }
+  values.set(5, 'Android');
+  values.set(12, 'Asia/Shanghai,8');
+  for (const [idx, key] of [[8, 'dpi'], [48, 'os_api']]) {
+    const raw = String(params[key] == null ? '' : params[key]);
+    values.set(idx, /^\d+$/.test(raw) ? zigzagN(parseInt(raw, 10)) : zigzagN(-999999));
+  }
+  const inner = sdkMsg([...values.entries()].sort((a, b) => a[0] - b[0]));
+  const fields = [
+    [1, inner], [3, 'android'], [4, SDK_VERSION_STR], [5, zigzagN(SDK_CODE_NUM)],
+    [6, params.aid], [7, params.version_name], [8, params.device_id],
+    [11, zigzagN(-999999)], [16, zigzagN(-999999)], [17, sentinel],
+  ];
+  if (token != null) fields.splice(1, 0, [2, token]);
+  return sdkMsg(fields);
+}
+function sdkUpdatedParams(params) {
+  return {
+    ...params, version_name: '7.4.3.32', version_code: '74332',
+    manifest_version_code: '74332', update_version_code: '74332',
+    device_platform: 'android', os: 'android',
+  };
+}
+function sdkPrepareBootstrap(ctx0, mats, img, ms0, token, previousLadon) {
+  const params = sdkUpdatedParams(ctx0.params);
+  const ctx = { params, cookies: ctx0.cookies };
+  const plaintext = sdkDevicePayload(params, img.sentinel, token);
+  for (let off = 0; off < 1024; off++) {
+    const ms = ms0 + off;
+    const fields = [
+      ['lc_id', SDK_LICENSE], ['platform', 'android'], ['device_platform', 'android'],
+      ['sdk_ver', SDK_VERSION_STR], ['sdk_ver_code', String(SDK_CODE_NUM)], ['app_ver', params.version_name],
+      ['version_code', params.version_code], ['aid', params.aid], ['sdkid', params.sdkid || ''],
+      ['subaid', params.subaid || ''], ['iid', params.iid], ['did', params.device_id],
+      ['bd_did', params.bd_did || ''], ['client_type', 'inhouse'], ['region_type', 'ml'],
+      ['mode', '2'], ['full_update_version_code', params.update_version_code],
+    ];
+    for (const key of ['os', 'ssmix', '_rticket', 'cdid', 'channel', 'app_name', 'version_name', 'manifest_version_code', 'update_version_code', 'resolution', 'dpi', 'device_type', 'device_brand', 'language', 'os_api', 'os_version', 'ac', 'host_abi', 'dragon_device_type', 'pv_player', 'compliance_status', 'need_personal_recommend', 'player_so_load', 'is_android_pad_screen', 'rom_version', 'device_id', 'klink_egdi']) {
+      const value = key === '_rticket' ? String(ms) : (key === 'need_personal_recommend' ? '1' : (params[key] == null ? '' : String(params[key])));
+      fields.push([key, value]);
+    }
+    const query = sdkUrlEncode(fields);
+    const body = sdkExchangeRequest(plaintext, ms, mats.commonKey, img.innerKey);
+    const signed = sdkSignV5(ctx, mats, img, query, body, ms, token, previousLadon, true);
+    if (signed) return { url: SDK_GET_TOKEN_URL + '?' + query, headers: signed.headers, body, nextLadon: signed.nextLadon };
+  }
+  throw new Error('sdk-bootstrap: không rơi vào biến thể proof tính được');
+}
+function sdkPreparePlayback(ctx0, mats, img, ms0, token, previousLadon, episodeId) {
+  const params = sdkUpdatedParams(ctx0.params);
+  const ctx = { params, cookies: ctx0.cookies };
+  const payload = {
+    dr_scene: 'player', mixed_video_id_map: { '1004': [String(episodeId)] },
+    biz_param: {
+      detail_page_version: 0, device_level: 4, disable_digg_stat: false,
+      need_all_video_definition: true, need_mp4_align: false, use_os_player: false,
+      use_server_dns: false, video_platform: 1024,
+    },
+  };
+  const body = zlib.gzipSync(Buffer.from(JSON.stringify(payload), 'utf8'));
+  const names = ('device_platform os ssmix _rticket cdid channel aid app_name version_code version_name manifest_version_code update_version_code resolution dpi device_type device_brand language os_api os_version ac host_abi dragon_device_type pv_player compliance_status need_personal_recommend player_so_load is_android_pad_screen rom_version device_id iid klink_egdi').split(' ');
+  for (let off = 0; off < 1024; off++) {
+    const ms = ms0 + off;
+    const pairs = [];
+    for (const name of names) {
+      const value = name === '_rticket' ? String(ms) : params[name];
+      if (value) pairs.push([name, String(value)]);
+    }
+    const query = sdkUrlEncode(pairs);
+    const signed = sdkSignV5(ctx, mats, img, query, body, ms, token, previousLadon, false);
+    if (signed) {
+      signed.headers['Content-Type'] = 'application/json; charset=utf-8';
+      signed.headers['Content-Encoding'] = 'gzip';
+      signed.headers.Accept = 'application/json';
+      signed.headers['X-Reading-Request'] = ms + '-' + (100000000 + Math.floor(Math.random() * 900000000));
+      signed.headers['X-TT-Store-Region'] = (ctx0.cookies && ctx0.cookies['store-region']) || 'cn';
+      signed.headers['X-TT-Store-Region-Src'] = 'did';
+      signed.headers['X-SS-REQ-TICKET'] = String(ms);
+      return { url: SDK_PLAYBACK_URL + '?' + query, headers: signed.headers, body, nextLadon: signed.nextLadon, ua: signed.headers['User-Agent'] };
+    }
+  }
+  throw new Error('sdk-playback: không rơi vào biến thể proof tính được');
+}
+async function sdkSend(prepared, limit) {
+  const r = await httpRaw('POST', prepared.url, prepared.headers, prepared.body, 30000);
+  if (r.status !== 200) throw new Error('sdk-send: HTTP ' + r.status);
+  if (!r.body.length || r.body.length > limit) throw new Error('sdk-send: đáp rỗng/quá cỡ');
+  return r.body;
+}
+let sdkState = null;
+async function sdkSession(cacheDir) {
+  if (sdkState && sdkState.cacheDir === cacheDir) return sdkState;
+  const matsAll = await sdkMaterials(cacheDir);
+  const ctx = await sdkRegister(cacheDir);
+  sdkState = { cacheDir, ctx, keys: matsAll.keys, img: matsAll.img, token: null, ladon: 0, fresh: false };
+  return sdkState;
+}
+async function sdkBootstrap(state) {
+  const mats = { signKey: state.keys.signKey, commonKey: state.keys.commonKey };
+  let prepared = sdkPrepareBootstrap(state.ctx, mats, state.img, Date.now(), null, state.ladon);
+  let result = sdkExchangeResponse(await sdkSend(prepared, 131072), state.keys.commonKey, state.img.innerKey);
+  state.ladon = prepared.nextLadon;
+  if (result.status === 202) {
+    prepared = sdkPrepareBootstrap(state.ctx, mats, state.img, Date.now(), result.token, state.ladon);
+    result = sdkExchangeResponse(await sdkSend(prepared, 131072), state.keys.commonKey, state.img.innerKey);
+    state.ladon = prepared.nextLadon;
+  }
+  if (result.status !== 200) throw new Error('sdk-bootstrap: trạng thái ' + result.status);
+  state.token = result.token;
+  state.fresh = true;
+  logFn({ kind: 'hg-sdk-bootstrap' });
+}
+async function sdkPlaybackOnce(state, episodeId) {
+  const mats = { signKey: state.keys.signKey, commonKey: state.keys.commonKey };
+  const prepared = sdkPreparePlayback(state.ctx, mats, state.img, Date.now(), state.token, state.ladon, episodeId);
+  state.ladon = prepared.nextLadon;
+  const raw = await sdkSend(prepared, 2 * 1024 * 1024);
+  const env = JSON.parse(raw.toString('utf8'));
+  if (!env || String(env.code) !== '0') throw new Error('sdk-playback: mã lỗi ' + (env && env.code));
+  const data = env.data || {};
+  const entries = data['1004'] || data;
+  const entry = entries && entries[String(episodeId)];
+  const model = entry && entry.video_model;
+  if (model == null) throw new Error('sdk-playback: không có mô hình phát');
+  const pb = parsePlaybackModel({ data: { video_model: model } }, String(episodeId));
+  pb.ua = prepared.ua;
+  return pb;
+}
+async function fetchViaSdkJs(episodeId) {
+  const cacheDir = path.join(dataBaseDir || os.tmpdir(), 'hongguo-sdk-cache');
+  const state = await sdkSession(cacheDir);
+  if (!state.token) await sdkBootstrap(state);
+  const reused = !state.fresh;
+  try {
+    const pb = await sdkPlaybackOnce(state, episodeId);
+    state.fresh = false;
+    logFn({ kind: 'hg-api-sdk-js', ep: String(episodeId) });
+    return pb;
+  } catch (e) {
+    if (!reused) throw e;
+    state.token = null; state.ladon = 0;
+    await sdkBootstrap(state);
+    const pb = await sdkPlaybackOnce(state, episodeId);
+    state.fresh = false;
+    logFn({ kind: 'hg-api-sdk-js', ep: String(episodeId) });
+    return pb;
+  }
 }
 const sleepMs = (ms) => new Promise((res) => setTimeout(res, ms));
 let lastStreamAt = 0;
@@ -812,7 +1570,7 @@ async function getEpisodeStream(seriesId, epN) {
   return { url: st.url, audioUrl: pb.audioUrl || '', decKey, ua: pb.ua || '', duration: pb.duration || ep.duration || 0, definition: st.definition, codec: st.codec, protected: !!st.protected, height: st.height || 0, capped: !!(st.height && st.height < 1080) };
 }
 
-module.exports = { init, getSeriesEpisodes, getEpisodeStream, deriveKey, newMedusaV5Input, assembleMedusaV5 };
+module.exports = { init, getSeriesEpisodes, getEpisodeStream, deriveKey, newMedusaV5Input, assembleMedusaV5, fetchViaSdkJs, _sdk: { sdkCrc16, sdkXteaChain, sdkSdiEncrypt, sdkSdiDecrypt, sdkLoadAssets, sdkDecodeConfig, sdkReadImage, sdkMaterials, sdkRegister, sdkSession, sdkBootstrap, sdkCompactCipher, sdkEnvelopeV5, sdkGorgonFlags, ttDecrypt, keyHash, xmxor, f13Variant, f13Tail } };
 
 // ================= X-MEDUSA V5 (port từ đặc tả công khai) =================
 const PLAYBACK_V5_SBOX = Buffer.from('UykP6eUfMW+Q90p+A002d4SrSSN80BNc3GMsMi/Tvg4mJKQX7NkVGn/2T2BzCof5RF7GraL4ZdIraWxBiPJMDfN7dVELk59rwv5og+aLyMciGBugvbCMmHG1DJoWtG7qju0gukuKFOD88UaNu+8FqT5anX3PBomGNcH9mfXeKHqAxZTaqrGbYnn711Bwy1LrJVXEVuOeeDmFOHTi8AE6wLZHQtjKEOS3nJVd6LhDzk7UZKanLtUICRyS57Pu3R4d0Sr6wyFhj6PWX5FnyYL0PWalPGoZl1hbNG2/lnL/N828BzstrhFFMwTfAIFUdrKhP8zbMLlXqKyv4SdAAkhZEjiSJWPjZAbTeiQQC3kCoCgETiGEU8KjmRmcnRPcQMVbpn5QInOFDr3BouIYi48tnjy5CbjEaiqfSm3ZMAfq+mW3s6iBqpCMx08K12u7tYYXw3ASygWkaf1E5i7s8eQnLOhgwK5erfmbINjwI0F0AG8/EQ12V9AWRdTv+PcUccv+HLL1Jkhye/PJ3lUVPgMbTWF1fbY9v3eC7q/pAYqIkTYvsUdZrDK6sDs0mutaN3xRVr5MjfvhOmhL2jnPg2aXyJRUX+DySRrOqfxiUvT/Hg/nK9Lfbmen9jXlvMbRpd2VHYmWCIehjrQMeFzbH4DtQimTM6uYzdZ/MWzVQ0ZYXczXWftyJ4mwiAfMD9opP35eGBm7A1NRcCCzHT0AN0lSvqLEIehiBAqeyJKgWyZreg0Mwxb0g7ga85cVZX/+Mq2N4MEwd2RgNSNu5TY+X5AOmnz4UKgc2ZYLbfczFyJvmeqm//Fc7DSsuYJGY5uRirKFFGanzfxK0bUsKulaWNNzTkfd1bdWAZP2RO+cQIt97jm01qq/Tedh4yUtTHujhDGHdF1V5qXbBdQrRcrtQ8DF0LZL+p2UpKnY8vDhoQjc/SiP0rwfx71nVBITgWnLCSSYdbo7aM+xEYCvrhBPyXiVccbfzgJBOIZ5auIePEiMwhufQjoGbC6r+Y4v3utXduT10JpRW6WMu6s+N7Cf1PbZJE34BRLoTNeVa+MBz2TxQp1YV3zCQfOixlUUT4Gq+VpOEI2olLOJcFYa6QAmGfu6yR+pIu0gK/xiywjg3ip/NjFDX4tHyKPFY7TbQHHOdMRtpvppap4oLR6CXWY7k7/VbEjc4YhLsQ/M6gY5KfdGRD/YMKQjLlPaIaHy0b3+vDoCwQobitMdBP1hZZDScqxzfpjrM69gUocWvueOwO6GmQMRdyd9nP8yVCxnyvX0RZFoEzWuDhePNAmngD24OJLd5bm38MdQ4krvB3ut1nigm4ULhOwVl+SWPLXmdd8cDW+2GEluzXbDXHmDJVkML7J6Xg==', 'base64');

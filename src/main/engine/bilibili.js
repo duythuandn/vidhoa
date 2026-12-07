@@ -127,17 +127,32 @@ function parseBvid(url) {
   const m = String(url).match(/\/video\/(BV[0-9A-Za-z]+)/) || String(url).match(/\b(BV[0-9A-Za-z]{10,})\b/);
   return m ? m[1] : null;
 }
-async function probe(url) {
+async function probe(url, opts = {}) {
   const bvid = parseBvid(url);
   if (!bvid) throw new Error('Link Bilibili không có mã BV');
   const d = await getJSON('https://api.bilibili.com/x/web-interface/view?bvid=' + bvid);
   const pages = (d.pages || []).map((p) => ({ cid: p.cid, part: p.part, duration: p.duration || 0 }));
-  return {
+  const info = {
     id: bvid, title: d.title || bvid, uploader: (d.owner && d.owner.name) || '',
     uploaderId: d.owner ? String(d.owner.mid) : '', duration: d.duration || 0,
     thumbnail: d.pic || '', webpageUrl: 'https://www.bilibili.com/video/' + bvid,
     heights: [], isPlaylist: false, cid: pages.length ? pages[0].cid : d.cid, pages,
   };
+  // Kiểm tra Hội viên chỉ khi được yêu cầu (đường dán link 1 video): gọi thêm playurl
+  // của phần 1. KHÔNG bật cho đường bổ sung thông tin hàng loạt của kênh (hàng trăm
+  // video, gọi dồn dập là bị 412).
+  if (opts.vipCheck && info.cid) {
+    try {
+      const pd = await fetchPlayurl(bvid, info.cid);
+      // So với thời lượng của PHẦN 1 (playurl chỉ nói về phần đang hỏi) — so với tổng
+      // cả bộ nhiều phần là báo nhầm: video hợp tập 19 tiếng, phần 1 chiếm một nửa
+      // tổng đã bị gắn cờ oan khi test thật 07/12.
+      const pv = previewInfo(pd, (pages[0] && pages[0].duration) || info.duration);
+      info.vipOnly = pv.preview;
+      if (pv.heights.length) info.heights = pv.heights;
+    } catch (_) {}
+  }
+  return info;
 }
 
 // ---------------- Probe channel (space) ----------------
@@ -207,21 +222,33 @@ async function probeChannelViaDynamic(mid, limit, cause) {
 }
 
 // ---------------- Playurl + download ----------------
-async function getStreams(bvid, cid, quality) {
+async function fetchPlayurl(bvid, cid) {
   const attempts = [
     () => getJSON('https://api.bilibili.com/x/player/wbi/playurl?bvid=' + bvid + '&cid=' + cid + '&qn=80&fnver=0&fnval=4048&fourk=1&voice_balance=1&gaia_source=&isGaiaAvoided=false&web_location=1550101', { signed: true, tries: 2 }),
     () => getJSON('https://api.bilibili.com/x/player/playurl?bvid=' + bvid + '&cid=' + cid + '&qn=80&fnver=0&fnval=4048&fourk=1&try_look=1', { tries: 2 }),
   ];
   let lastErr = null;
   for (const fn of attempts) {
-    try {
-      const d = await fn();
-      const picked = pickStreams(d, quality);
-      if (picked) return picked;
-      lastErr = new Error('Bilibili không trả luồng phát cho video này');
-    } catch (e) { lastErr = e; }
+    try { const d = await fn(); if (d) return d; } catch (e) { lastErr = e; }
   }
-  throw lastErr || new Error('Không lấy được luồng phát từ Bilibili');
+  throw lastErr || new Error('Bilibili không trả luồng phát cho video này');
+}
+// Video Hội viên (大会员): phiên khách không có quyền xem trọn — playurl chỉ cấp bản
+// xem thử (~6 phút). Nhận biết qua cờ is_preview, hoặc timelength của luồng ngắn hơn
+// hẳn thời lượng thật của video.
+function previewInfo(d, fullDurationSec) {
+  if (!d) return { preview: false, heights: [] };
+  const tl = (d.timelength || 0) / 1000;
+  const preview = d.is_preview === 1 || d.is_preview === true || (tl > 0 && fullDurationSec > 0 && tl < fullDurationSec * 0.7);
+  const heights = d.dash && Array.isArray(d.dash.video) ? [...new Set(d.dash.video.map((v) => v.height).filter(Boolean))].sort((a, b) => a - b) : [];
+  return { preview, heights };
+}
+async function getStreams(bvid, cid, quality, fullDurationSec = 0) {
+  const d = await fetchPlayurl(bvid, cid);
+  const picked = pickStreams(d, quality);
+  if (!picked) throw new Error('Bilibili không trả luồng phát cho video này');
+  picked.preview = previewInfo(d, fullDurationSec).preview;
+  return picked;
 }
 function pickStreams(d, quality) {
   if (!d) return null;
@@ -285,7 +312,8 @@ async function download(url, opts) {
   fs.mkdirSync(outDir, { recursive: true });
   const info = await probe(url);
   if (!info.cid) throw new Error('Video này không có luồng phát (có thể đã bị xoá hoặc giới hạn vùng)');
-  const streams = await getStreams(info.id, info.cid, quality);
+  const streams = await getStreams(info.id, info.cid, quality, (info.pages && info.pages[0] && info.pages[0].duration) || info.duration);
+  if (streams.preview && opts.onPreview) { try { opts.onPreview(); } catch (_) {} }
   const safe = (info.title || info.id).replace(/[\\/:*?"<>|]/g, '').slice(0, 80).trim() || info.id;
   const finalPath = path.join(outDir, safe + ' [' + info.id + '].mp4');
   const tmpV = finalPath + '.video.tmp';
@@ -358,4 +386,4 @@ async function searchAll(keyword) {
   return out;
 }
 
-module.exports = { probe, probeChannel, download, getStreams, parseBvid, searchAll, _test: { getMixinKey, encWbi, lengthToSec, parseBvid } };
+module.exports = { probe, probeChannel, download, getStreams, parseBvid, searchAll, _test: { getMixinKey, encWbi, lengthToSec, parseBvid, fetchPlayurl, previewInfo } };

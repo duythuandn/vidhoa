@@ -163,6 +163,7 @@ async function probe(url, extra = {}) {
     uploaderId: d.uploader_id || '', duration: d.duration || 0, thumbnail: d.thumbnail || '',
     webpageUrl: d.webpage_url || url, heights,
     isPlaylist: d._type === 'playlist',
+    vipOnly: d.availability === 'premium_only' || !!d.is_preview,
   };
 }
 
