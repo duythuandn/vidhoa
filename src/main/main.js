@@ -110,6 +110,13 @@ function probeDurationSec(file) {
     res(m ? (+m[1]) * 3600 + (+m[2]) * 60 + parseFloat(m[3]) : 0);
   }));
 }
+// Chiều cao "p" của file đã tải = cạnh ngắn của khung hình (1080x1920 và 1920x1080 đều là 1080p).
+function probeHeight(file) {
+  return new Promise((res) => execFile(ytdlp.ffmpegPath(), ['-i', file], { timeout: 30000 }, (_e, _o, stderr) => {
+    const m = /Video:.*?,\s*(\d{2,5})x(\d{2,5})/.exec(stderr || '');
+    res(m ? Math.min(parseInt(m[1], 10), parseInt(m[2], 10)) : 0);
+  }));
+}
 // Cổng kiểm chứng sau tải (trị dứt điểm vụ bắt nhầm luồng): file phải ĐỦ DÀI (chặn bản
 // xem thử 10 giây của Hongguo) và HÌNH KHÔNG ĐEN/XÁM. Không đạt -> runJob tự thử luồng
 // dự phòng tiếp theo thay vì giao file hỏng cho người dùng.
@@ -428,6 +435,7 @@ async function runJob(job) {
         onProgress: (p) => { job.percent = p.percent; job.speed = p.speed; job.eta = p.eta; pushState(); },
         registerProc: (c) => { job.proc = c; },
         log: (m) => { job.speed = m; pushState(); },
+        onPreview: () => { job.previewOnly = true; },
       };
       try { file = await bili.download(job.url, dlOpts); }
       catch (eBili) {
@@ -443,8 +451,17 @@ async function runJob(job) {
       file = await ensurePlayable(file, job);
     }
     if (!file || !fs.existsSync(file)) throw new Error('Tải xong nhưng không tìm thấy file kết quả — hãy thử tải lại');
+    // Báo chất lượng đồng bộ mọi nguồn (trước đây chỉ Hongguo báo lúc lấy luồng):
+    // đo cạnh ngắn của file thật — thấp hơn mức đã chọn thì ghi chú vào hàng đợi +
+    // thư viện để người dùng biết nguồn chỉ có đến vậy, không phải app tải sai.
+    if (!job.audioOnly) {
+      if (job.previewOnly) job.note = 'Chỉ tải được bản xem thử (~6 phút) — video Hội viên (大会员), cần tài khoản VIP mới lấy được bản đầy đủ';
+      else if (job.quality) {
+        try { const h = await probeHeight(file); if (h && h < job.quality) job.note = 'Chất lượng thực tế ' + h + 'p — thấp hơn mức ' + job.quality + 'p đã chọn (nguồn chỉ có đến vậy)'; } catch (_) {}
+      }
+    }
     job.status = 'done'; job.percent = 100; job.file = file;
-    const item = { title: job.title, platform: job.platform, url: job.url, file, thumbnail: job.thumbnail || '', downloadedAt: new Date().toISOString(), seriesId: job.seriesId || null, suspect: !!job.suspect, suspectChecked: !!job.suspect };
+    const item = { title: job.title, platform: job.platform, url: job.url, file, thumbnail: job.thumbnail || '', downloadedAt: new Date().toISOString(), seriesId: job.seriesId || null, suspect: !!job.suspect, suspectChecked: !!job.suspect, note: job.note || '' };
     addLibrary(item); addHistory({ ...item, ok: true });
   } catch (e) {
     if (job.status === 'paused') { pushState(); return; }
@@ -599,7 +616,7 @@ async function probeDouyinHidden(url) {
 
 async function probeVideoSmart(url, extra = {}) {
   if (parse.detectPlatform(url).id === 'bilibili' && bili.parseBvid(url)) {
-    try { return await bili.probe(url); }
+    try { return await bili.probe(url, { vipCheck: true }); }
     catch (eBili) { try { return await ytdlp.probe(url, extra); } catch (_) { throw eBili; } }
   }
   return ytdlp.probe(url, extra);
@@ -766,6 +783,7 @@ ipcMain.handle('open-guide', () => {
 });
 ipcMain.handle('open-download-dir', () => { fs.mkdirSync(settings().downloadDir, { recursive: true }); shell.openPath(settings().downloadDir); });
 ipcMain.handle('remove-library', (_e, file) => { writeJson('library.json', readJson('library.json', []).filter((x) => x.file !== file)); pushState(); });
+ipcMain.handle('clear-library', () => { writeJson('library.json', []); pushState(); });
 ipcMain.handle('clear-history', () => { writeJson('history.json', []); pushState(); });
 ipcMain.handle('remove-history', (_e, idx) => { const h = readJson('history.json', []); if (idx >= 0 && idx < h.length) { h.splice(idx, 1); writeJson('history.json', h); } pushState(); });
 ipcMain.handle('ensure-engine', async () => { await ytdlp.ensureYtDlp(); return true; });

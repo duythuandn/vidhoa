@@ -41,6 +41,7 @@ contextBridge.exposeInMainWorld('api', {
   openFile: (f) => ipcRenderer.invoke('open-file', f),
   openDownloadDir: () => ipcRenderer.invoke('open-download-dir'),
   removeLibrary: (f) => ipcRenderer.invoke('remove-library', f),
+  clearLibrary: () => ipcRenderer.invoke('clear-library'),
   clearHistory: () => ipcRenderer.invoke('clear-history'),
   removeHistory: (i) => ipcRenderer.invoke('remove-history', i),
   ensureEngine: () => ipcRenderer.invoke('ensure-engine'),
