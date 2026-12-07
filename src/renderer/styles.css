@@ -107,6 +107,7 @@ html[data-theme="light"] .nav-item.active { color: #1d1d1f; background: rgba(232
 .progress.done > div { background: var(--ok); }
 .plat { background: var(--surface2); border: 1px solid var(--border); border-radius: 4px; font-size: 11px; padding: 1px 7px; color: var(--muted); white-space: nowrap; }
 .status-err { color: var(--err); }
+.status-warn { color: #d97706; }
 .status-ok { color: var(--ok); }
 .settings-card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 4px 20px 16px; max-width: 860px; margin: 0 auto; }
 #view-settings .view-head { max-width: 860px; margin: 0 auto 16px; }
@@ -124,6 +125,20 @@ html[data-theme="light"] .nav-item.active { color: #1d1d1f; background: rgba(232
 #toast { position: fixed; bottom: 22px; left: 50%; transform: translateX(-50%); background: #2b2b2b; border: 1px solid #454545; color: #fff; padding: 10px 18px; border-radius: 8px; font-size: 13px; max-width: 70vw; z-index: 50; box-shadow: 0 6px 24px rgba(0,0,0,.28); text-align: center; }
 #donate-modal { position: fixed; inset: 0; background: rgba(0,0,0,.45); display: flex; align-items: center; justify-content: center; z-index: 60; }
 #donate-modal.hidden { display: none; }
+#hg-quality-modal { position: fixed; inset: 0; background: rgba(0,0,0,.45); display: flex; align-items: center; justify-content: center; z-index: 60; }
+#hg-quality-modal.hidden { display: none; }
+#app-loading { position: fixed; inset: 0; background: rgba(0,0,0,.45); display: flex; align-items: center; justify-content: center; z-index: 61; }
+#app-loading.hidden { display: none; }
+#clear-library-modal { position: fixed; inset: 0; background: rgba(0,0,0,.45); display: flex; align-items: center; justify-content: center; z-index: 60; }
+#clear-library-modal.hidden { display: none; }
+.app-loading-card { width: 320px; display: flex; flex-direction: column; align-items: center; gap: 14px; padding: 26px 22px 20px; text-align: center; }
+.app-loading-card .donate-text { margin: 0; }
+.app-spinner { width: 30px; height: 30px; border-radius: 50%; border: 3px solid var(--border); border-top-color: var(--accent); animation: app-spin .8s linear infinite; }
+@keyframes app-spin { to { transform: rotate(360deg); } }
+#vip-modal { position: fixed; inset: 0; background: rgba(0,0,0,.45); display: flex; align-items: center; justify-content: center; z-index: 60; }
+#vip-modal.hidden { display: none; }
+#donate-choice-modal { position: fixed; inset: 0; background: rgba(0,0,0,.45); display: flex; align-items: center; justify-content: center; z-index: 61; }
+#donate-choice-modal.hidden { display: none; }
 .donate-card { position: relative; width: 400px; max-width: 90vw; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 22px 22px 18px; color: var(--text); box-shadow: 0 12px 40px rgba(0,0,0,.35); }
 .donate-x { position: absolute; top: 8px; right: 8px; width: 28px; height: 28px; background: none; border: 0; border-radius: 6px; color: var(--muted); font-size: 13px; cursor: pointer; }
 .donate-x:hover { background: var(--border); color: var(--text); }

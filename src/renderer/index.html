@@ -24,7 +24,8 @@
     <div class="side-spacer"></div>
     <button class="nav-item" data-view="settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h8"/><path d="M18 7h2"/><circle cx="15" cy="7" r="2.2"/><path d="M4 17h2"/><path d="M12 17h8"/><circle cx="9" cy="17" r="2.2"/></svg>Cài đặt</button>
     <button class="side-donate" id="side-donate"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20.3C6.9 16.4 3.6 13.2 3.6 9.7 3.6 7.1 5.6 5.1 8.1 5.1c1.6 0 3.1.9 3.9 2.2.8-1.3 2.3-2.2 3.9-2.2 2.5 0 4.5 2 4.5 4.6 0 3.5-3.3 6.7-8.4 10.6Z"/></svg>Ủng hộ tác giả</button>
-    <div class="side-foot"><span class="status-dot"></span><span>Không cần đăng nhập</span><span class="side-ver">v1.9.85</span></div>
+    <button class="side-donate" id="side-ttsfree"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4V5Z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.4 5.6a9 9 0 0 1 0 12.8"/></svg>TTSFree · Tạo giọng nói miễn phí</button>
+    <div class="side-foot"><span class="status-dot"></span><span>Không cần đăng nhập</span><span class="side-ver">v1.9.86</span></div>
   </aside>
 
   <main id="main">
@@ -162,7 +163,7 @@
 
     <!-- THƯ VIỆN -->
     <section class="view" id="view-library">
-      <div class="view-head"><h2>Thư viện</h2><input id="library-search" type="text" placeholder="Tìm trong thư viện..."><button class="btn-quiet" id="open-dir-btn">Mở thư mục tải</button></div>
+      <div class="view-head"><h2>Thư viện</h2><input id="library-search" type="text" placeholder="Tìm trong thư viện..."><button class="btn-quiet" id="open-dir-btn">Mở thư mục tải</button><button class="btn-quiet" id="clear-library-btn">Xoá tất cả</button></div>
       <div id="library-grid" class="lib-grid"></div>
     </section>
 
@@ -233,6 +234,56 @@
     <div class="donate-actions">
       <button class="btn-quiet" id="donate-later">Để sau</button>
       <button class="btn-primary" id="donate-go">Ủng hộ tác giả</button>
+    </div>
+  </div>
+</div>
+<div id="donate-choice-modal" class="hidden">
+  <div class="donate-card">
+    <button class="donate-x" id="donate-choice-x" title="Đóng">✕</button>
+    <div class="donate-title">Ủng hộ VidHoa</div>
+    <p class="donate-text">Chọn loại tiền bạn muốn ủng hộ — tiền vẫn về tác giả như nhau, Stripe tự quy đổi phần còn lại.</p>
+    <div class="donate-actions">
+      <button class="btn-quiet" id="donate-jpy">Ủng hộ bằng Yên ¥</button>
+      <button class="btn-primary" id="donate-vnd">Ủng hộ bằng VNĐ ₫</button>
+    </div>
+  </div>
+</div>
+<div id="hg-quality-modal" class="hidden">
+  <div class="donate-card">
+    <button class="donate-x" id="hg-quality-x" title="Đóng">✕</button>
+    <div class="donate-title">Chọn cách tải</div>
+    <p class="donate-text" id="hg-quality-text"></p>
+    <div class="donate-actions">
+      <button class="btn-quiet" id="hg-quality-fast">Tải nhanh · 360p</button>
+      <button class="btn-primary" id="hg-quality-high">Chất lượng cao · tới 1080p</button>
+    </div>
+  </div>
+</div>
+<div id="app-loading" class="hidden">
+  <div class="donate-card app-loading-card">
+    <div class="app-spinner"></div>
+    <p class="donate-text" id="app-loading-text">Đang lấy luồng…</p>
+  </div>
+</div>
+<div id="vip-modal" class="hidden">
+  <div class="donate-card">
+    <button class="donate-x" id="vip-x" title="Đóng">✕</button>
+    <div class="donate-title">Video Hội viên Bilibili</div>
+    <p class="donate-text">Video này là nội dung <b>Hội viên (大会员)</b> — cần tài khoản Bilibili có gói VIP mới tải được bản đầy đủ. VidHoa chạy bằng phiên khách nên chỉ tải được <b>đoạn xem thử khoảng 6 phút</b>.</p>
+    <div class="donate-actions">
+      <button class="btn-quiet" id="vip-cancel">Để sau</button>
+      <button class="btn-primary" id="vip-go">Vẫn tải bản xem thử</button>
+    </div>
+  </div>
+</div>
+<div id="clear-library-modal" class="hidden">
+  <div class="donate-card">
+    <button class="donate-x" id="clear-library-x" title="Đóng">✕</button>
+    <div class="donate-title">Xoá tất cả khỏi thư viện?</div>
+    <p class="donate-text" id="clear-library-text"></p>
+    <div class="donate-actions">
+      <button class="btn-quiet" id="clear-library-cancel">Huỷ</button>
+      <button class="btn-primary" id="clear-library-go">Xoá tất cả</button>
     </div>
   </div>
 </div>

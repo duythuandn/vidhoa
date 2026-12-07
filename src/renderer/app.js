@@ -52,6 +52,7 @@ async function doProbe() {
   if (hgUrl) { handleHongguoLink(hgUrl.replace(/[)\].,]+$/, '')); return; }
   const btn = $('#paste-btn'); btn.disabled = true; btn.textContent = 'Đang phân tích...';
   $('#probe-result').innerHTML = '<p class="empty">Đang phân tích link (lần đầu có thể lâu vì tải engine)...</p>';
+  waitShow('Đang phân tích link…');
   try {
     const r = await window.api.probeLink(text);
     if (r.kind === 'channel') openSeries(r);
@@ -69,7 +70,7 @@ async function doProbe() {
       return;
     }
     $('#probe-result').innerHTML = '<p class="empty status-err">' + esc(String(e.message || '').replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/, '')) + '</p>';
-  } finally { btn.disabled = false; btn.textContent = '↓ Kéo về'; }
+  } finally { waitHide(); btn.disabled = false; btn.textContent = '↓ Kéo về'; }
 }
 
 // Link Hongguo dán ở Trang chủ: link cả bộ -> mở trang bộ; link 1 tập -> thẻ tải tập đó.
@@ -95,7 +96,10 @@ async function handleHongguoLink(url) {
     $('#probe-result').innerHTML = '';
     if (ep) { hgDownloadEpisode(seriesId, ep, title, cover, false, prot); return; }
     {
-      const { list: cands, audioUrl } = await hgCollect(url);
+      waitShow('Đang bắt luồng từ trang xem…');
+      let collected;
+      try { collected = await hgCollect(url); } finally { waitHide(); }
+      const { list: cands, audioUrl } = collected;
       if (!cands.length) { toast('Chưa bắt được luồng — mở tập trong Lướt web, cho video chạy rồi thử lại'); return; }
       await window.api.enqueue({ url, platform: 'hongguo', title: title + ' — ' + epTitle, thumbnail: cover, quality: 1080, directUrl: cands[0], altUrls: cands.slice(1), audioUrl: audioUrl || undefined, minDur: 25, id: 'hongguo-' + vid });
       toast('Đã thêm vào hàng đợi tải'); showView('queue');
@@ -115,6 +119,7 @@ function renderProbeVideo(r) {
     (r.thumbnail ? '<img src="' + esc(r.thumbnail) + '" alt="">' : '<img alt="">') +
     '<div><div class="t">' + esc(r.title) + '</div>' +
     '<div class="muted">' + esc(r.uploader || '') + (r.duration ? ' · ' + fmtDur(r.duration) : '') + ' · <span class="plat">' + esc(r.platformName) + '</span></div>' +
+    (r.vipOnly ? '<div class="small status-warn" style="margin-top:4px">⚠ Video Hội viên (大会员) — phiên khách chỉ tải được đoạn xem thử ~6 phút, không phải bản đầy đủ.</div>' : '') +
     '<div class="quality-row"><span class="muted">Chất lượng:</span>' + qualityButtons(r.heights) +
     '<button class="btn-primary" id="pv-download">↓ Tải ngay</button>' +
     '<button class="btn-quiet" id="pv-mp3">Chỉ lấy MP3</button>' +
@@ -123,8 +128,9 @@ function renderProbeVideo(r) {
     (r.pages && r.pages.length > 1 ? '<div class="muted" style="margin-top:6px">Video này gồm ' + r.pages.length + ' phần — “Tải ngay” tải phần 1, bấm nút kênh để xem và tải từng phần.</div>' : '') +
     '</div></div>';
   $$('#probe-result .quality-row button[data-h]').forEach((b) => b.addEventListener('click', () => { probeQuality = +b.dataset.h; $$('#probe-result .quality-row button[data-h]').forEach((x) => x.classList.toggle('sel', x === b)); }));
-  $('#pv-download').addEventListener('click', () => { enqueueVideo(r, false); toast('Đã thêm vào hàng đợi tải'); showView('queue'); });
-  $('#pv-mp3').addEventListener('click', () => { enqueueVideo(r, true); toast('Đã thêm vào hàng đợi (MP3)'); showView('queue'); });
+  const guardVip = (fn) => () => { if (r.vipOnly) { vipAsk(fn); return; } fn(); };
+  $('#pv-download').addEventListener('click', guardVip(() => { enqueueVideo(r, false); toast('Đã thêm vào hàng đợi tải'); showView('queue'); }));
+  $('#pv-mp3').addEventListener('click', guardVip(() => { enqueueVideo(r, true); toast('Đã thêm vào hàng đợi (MP3)'); showView('queue'); }));
   const chBtn = $('#pv-channel');
   if (chBtn) chBtn.addEventListener('click', async () => {
     chBtn.disabled = true; chBtn.textContent = 'Đang mở kênh…';
@@ -221,10 +227,12 @@ function render() {
   $('#library-grid').innerHTML = lib.length ? lib.map((x) =>
     '<div class="lib-card">' + ((x.thumbUrl || x.thumbnail) ? '<img src="' + esc(x.thumbUrl || x.thumbnail) + '" alt="">' : '<div class="lib-ph">▶</div>') + '<div class="l-body"><div class="l-title">' + esc(x.title) + '</div><div class="muted small">' + platName(x.platform) + ' · ' + new Date(x.downloadedAt).toLocaleDateString('vi-VN') + '</div>' +
     (x.suspect ? '<div class="small" style="color:#e5484d">⚠ Nghi lỗi hình (đen/xám) — nên tải lại bằng đường khác</div>' : '') +
+    (x.note ? '<div class="small status-warn">⚠ ' + esc(x.note) + '</div>' : '') +
     '<div class="l-actions"><button class="btn-quiet" data-open="' + esc(x.file) + '">Mở thư mục</button><button class="btn-quiet" data-del="' + esc(x.file) + '">Xoá khỏi thư viện</button></div></div></div>').join('')
     : '<p class="empty">Thư viện trống.</p>';
   $$('#library-grid [data-open]').forEach((b) => b.addEventListener('click', () => window.api.openFile(b.dataset.open)));
   $$('#library-grid [data-del]').forEach((b) => b.addEventListener('click', () => window.api.removeLibrary(b.dataset.del)));
+  const clb = $('#clear-library-btn'); if (clb) clb.style.display = S.library.length ? '' : 'none';
 
   // Tác giả
   $('#authors-list').innerHTML = S.authors.length ? S.authors.map((a) =>
@@ -237,8 +245,10 @@ function render() {
   $$('#authors-list [data-profile]').forEach((b) => b.addEventListener('click', () => { const a = S.authors.find((x) => x.id === b.dataset.profile); if (a) openProfile(a); }));
   $$('#authors-list [data-check]').forEach((b) => b.addEventListener('click', async () => {
     b.disabled = true; b.textContent = 'Đang kiểm tra...';
+    waitShow('Đang kiểm tra video mới…');
     try { const r = await window.api.refreshAuthor(b.dataset.check); toast(r.fresh.length ? 'Có ' + r.fresh.length + ' video mới — đã tự thêm vào hàng đợi' : 'Chưa có video mới'); if (r.fresh.length) { const a = S.authors.find((x) => x.id === b.dataset.check); window.api.enqueueMany(r.fresh.map((e) => ({ url: e.url, platform: a.platform, title: e.title, thumbnail: e.thumbnail, seriesId: a.url, id: a.platform + '-' + e.id }))); } }
     catch (e) { toast(e.message); }
+    finally { waitHide(); }
     b.disabled = false; b.textContent = 'Kiểm tra video mới';
   }));
   $$('#authors-list [data-unfollow]').forEach((b) => b.addEventListener('click', () => window.api.unfollowAuthor(b.dataset.unfollow)));
@@ -250,7 +260,7 @@ function render() {
     '<div class="queue-row">' + (j.thumbnail ? '<img src="' + esc(j.thumbnail) + '" alt="">' : '') +
     '<div class="q-main"><div class="q-title">' + esc(j.title || j.url) + '</div>' +
     '<div class="progress' + (j.status === 'done' ? ' done' : '') + '"><div style="width:' + (j.percent || 0) + '%"></div></div>' +
-    '<div class="muted small">' + (j.percent || 0) + '%' + (j.speed ? ' · ' + esc(j.speed) : '') + (j.eta ? ' · còn ' + esc(j.eta) : '') + (j.error ? ' · <span class="status-err">' + esc(j.error) + '</span>' : '') + '</div></div>' +
+    '<div class="muted small">' + (j.percent || 0) + '%' + (j.speed ? ' · ' + esc(j.speed) : '') + (j.eta ? ' · còn ' + esc(j.eta) : '') + (j.error ? ' · <span class="status-err">' + esc(j.error) + '</span>' : '') + (j.note ? '<br><span class="status-warn">' + esc(j.note) + '</span>' : '') + '</div></div>' +
     '<span class="plat">' + platName(j.platform) + '</span><span class="muted">' + qs[j.status] + '</span>' +
     (j.status === 'downloading' ? '<button class="btn-quiet" data-pause="' + j.id + '">Tạm dừng</button>' : '') +
     ((j.status === 'paused' || j.status === 'error') ? '<button class="btn-quiet" data-resume="' + j.id + '">Tải tiếp</button>' : '') +
@@ -270,6 +280,24 @@ function render() {
 }
 
 $('#library-search').addEventListener('input', render);
+$('#clear-library-btn').addEventListener('click', () => {
+  if (!S.library.length) return;
+  $('#clear-library-text').innerHTML = 'Toàn bộ <b>' + S.library.length + ' mục</b> sẽ bị xoá khỏi danh sách thư viện. File video vẫn còn nguyên trong thư mục tải, không bị xoá.';
+  $('#clear-library-modal').classList.remove('hidden');
+});
+$('#clear-library-go').addEventListener('click', async () => {
+  $('#clear-library-modal').classList.add('hidden');
+  await window.api.clearLibrary();
+  toast('Đã xoá tất cả khỏi thư viện');
+});
+$('#clear-library-cancel').addEventListener('click', () => $('#clear-library-modal').classList.add('hidden'));
+$('#clear-library-x').addEventListener('click', () => $('#clear-library-modal').classList.add('hidden'));
+// Hộp hỏi riêng cho video Hội viên Bilibili: giải thích trước khi tải bản xem thử.
+let vipPending = null;
+function vipAsk(fn) { vipPending = fn; $('#vip-modal').classList.remove('hidden'); }
+$('#vip-go').addEventListener('click', () => { $('#vip-modal').classList.add('hidden'); const fn = vipPending; vipPending = null; if (fn) fn(); });
+$('#vip-cancel').addEventListener('click', () => { $('#vip-modal').classList.add('hidden'); vipPending = null; });
+$('#vip-x').addEventListener('click', () => { $('#vip-modal').classList.add('hidden'); vipPending = null; });
 $('#open-dir-btn').addEventListener('click', () => window.api.openDownloadDir());
 
 // ---------- Cài đặt ----------
@@ -412,6 +440,7 @@ $('#bw-grab').addEventListener('click', async () => {
   bwSync();
   const btn = $('#bw-grab'); btn.disabled = true; btn.textContent = 'Đang phân tích...';
   $('#browse-result').innerHTML = '';
+  waitShow('Đang phân tích trang đang mở…');
   try {
     const r = await window.api.browseGrab(bwUrl);
     probeQuality = S.settings.quality || 1080;
@@ -421,7 +450,7 @@ $('#bw-grab').addEventListener('click', async () => {
       '<div class="muted">' + esc(r.uploader || '') + (r.duration ? ' · ' + fmtDur(r.duration) : '') + ' · <span class="plat">' + esc(r.platformName) + '</span> · dùng cookie khách của phiên lướt</div>' +
       '<div class="quality-row"><button class="btn-primary" id="bg-download">↓ Tải ngay</button>' +
       '<button class="btn-quiet" id="bg-close">Đóng</button></div></div></div>';
-    $('#bg-download').addEventListener('click', () => { enqueueVideo(r, false); toast('Đã thêm vào hàng đợi tải'); $('#browse-result').innerHTML = ''; showView('queue'); });
+    $('#bg-download').addEventListener('click', () => { const go = () => { enqueueVideo(r, false); toast('Đã thêm vào hàng đợi tải'); $('#browse-result').innerHTML = ''; showView('queue'); }; if (r.vipOnly) vipAsk(go); else go(); });
     $('#bg-close').addEventListener('click', () => { $('#browse-result').innerHTML = ''; });
   } catch (e) {
     // Trang tập Hongguo bị mã hoá chống tải: đừng phí công bắt luồng web (file trên
@@ -522,14 +551,32 @@ $('#bw-grab').addEventListener('click', async () => {
     } else {
       $('#browse-result').innerHTML = '<p class="empty status-err">Chưa bắt được video ở trang này — hãy để video chạy thêm vài giây rồi bấm lại. Riêng phim Hongguo: tải qua mục "Phim ngắn Hongguo" ở Trang chủ là chắc nhất.</p>';
     }
-  } finally { btn.disabled = false; btn.textContent = '⬇ Tải video ở trang này'; }
+  } finally { waitHide(); btn.disabled = false; btn.textContent = '⬇ Tải video ở trang này'; }
 });
 
 // ---------- Khởi động ----------
-window.api.onState((s) => { S = s; render(); trackDonate(); });
+// Báo khi tải xong mà chất lượng thực tế thấp hơn mức đã chọn (ghi chú do main gắn):
+// mỗi job chỉ báo 1 lần, lúc nó vừa chuyển sang "done".
+const _noteToasted = new Set();
+let _noteSeeded = false;
+function trackQualityNotes() {
+  const done = (S.queue || []).filter((j) => j.status === 'done' && j.id);
+  if (!_noteSeeded) { done.forEach((j) => _noteToasted.add(j.id)); _noteSeeded = true; return; }
+  for (const j of done) {
+    if (!_noteToasted.has(j.id)) {
+      _noteToasted.add(j.id);
+      if (j.note) toast('Đã tải xong “' + (j.title || 'video') + '” — ' + j.note, 7000);
+    }
+  }
+}
+window.api.onState((s) => { S = s; render(); trackDonate(); trackQualityNotes(); });
 
 // --- Nhắc ủng hộ: hiện sau khi người dùng tải thành công một số video ---
 const DONATE_URL = 'https://donate.stripe.com/eVqeVe2bs2I12zy0fSgA800';
+const DONATE_URL_VND = 'https://donate.stripe.com/9B64gAcQ66Yh7TSfaMgA801';
+function openDonateChoice() { $('#donate-choice-modal').classList.remove('hidden'); }
+function closeDonateChoice() { $('#donate-choice-modal').classList.add('hidden'); }
+const TTSFREE_URL = 'https://ttsfree.net';
 const _donateCounted = new Set();
 let _donateSeeded = false;
 let _donateOpen = false;
@@ -558,7 +605,10 @@ function closeDonateModal(gap) {
   $('#donate-modal').classList.add('hidden');
   _donateOpen = false;
 }
-$('#donate-go').addEventListener('click', () => { window.api.openExternal(DONATE_URL); closeDonateModal(30); });
+$('#donate-go').addEventListener('click', () => { closeDonateModal(30); openDonateChoice(); });
+$('#donate-vnd').addEventListener('click', () => { window.api.openExternal(DONATE_URL_VND); closeDonateChoice(); });
+$('#donate-jpy').addEventListener('click', () => { window.api.openExternal(DONATE_URL); closeDonateChoice(); });
+$('#donate-choice-x').addEventListener('click', closeDonateChoice);
 $('#donate-later').addEventListener('click', () => closeDonateModal(15));
 $('#donate-x').addEventListener('click', () => closeDonateModal(15));
 window.api.getState().then((s) => { S = s; fillSettings(); render(); window.api.ensureEngine().catch(() => {}); });
@@ -751,8 +801,12 @@ async function openHgSeries(id) {
     }));
     updateSel();
     const dlEps = async (eps) => {
+      // Có tập mở trong danh sách: hỏi 1 lần cho cả lượt (nhanh 360p hay cao 1080p).
+      let pref;
+      const openCount = eps.filter((e) => e.vid).length;
+      if (openCount) { pref = await hgAskQuality(openCount); if (!pref) return; }
       let ok = 0;
-      for (let i = 0; i < eps.length; i++) { toast('Đang lấy tập ' + eps[i].n + '/' + d.episodes.length + '…'); if (await hgDownloadEpisode(d.id, eps[i], d.title, d.cover, true, d.protected)) ok++; }
+      for (let i = 0; i < eps.length; i++) { toast('Đang lấy tập ' + eps[i].n + '/' + d.episodes.length + '…'); if (await hgDownloadEpisode(d.id, eps[i], d.title, d.cover, true, d.protected, pref)) ok++; }
       toast('Đã lấy ' + ok + '/' + eps.length + ' tập — xem tiến độ ở Hàng đợi'); showView('queue');
     };
     $('#hg-all').addEventListener('click', () => dlEps(d.episodes));
@@ -807,15 +861,18 @@ async function xfDownloadEpisodes(d, eps) {
   const locked = eps.filter((e) => !e.unlock).length;
   if (locked) toast('Có ' + locked + ' tập khoá — bản tải về có thể bị rút gọn (bản xem thử của Tây Phạn)', 5200);
   let ok = 0;
-  for (let i = 0; i < eps.length; i++) {
-    const ep = eps[i];
-    toast('Đang lấy tập ' + ep.n + '/' + d.episodes.length + '…');
-    try {
-      const final = await window.api.xifanResolve(ep.playUrl);
-      await window.api.enqueue({ url: ep.playUrl, platform: 'xifan', title: d.title + ' — Tập ' + ep.n, thumbnail: d.cover, quality: 1080, directUrl: final, id: 'xifan-' + d.source + '-' + d.id + '-' + ep.n });
-      ok++;
-    } catch (e) { toast('Tập ' + ep.n + ' lỗi: ' + e.message); }
-  }
+  waitShow('Đang lấy tập…');
+  try {
+    for (let i = 0; i < eps.length; i++) {
+      const ep = eps[i];
+      $('#app-loading-text').textContent = 'Đang lấy tập ' + ep.n + '/' + d.episodes.length + '…';
+      try {
+        const final = await window.api.xifanResolve(ep.playUrl);
+        await window.api.enqueue({ url: ep.playUrl, platform: 'xifan', title: d.title + ' — Tập ' + ep.n, thumbnail: d.cover, quality: 1080, directUrl: final, id: 'xifan-' + d.source + '-' + d.id + '-' + ep.n });
+        ok++;
+      } catch (e) { toast('Tập ' + ep.n + ' lỗi: ' + e.message); }
+    }
+  } finally { waitHide(); }
   toast('Đã thêm ' + ok + '/' + eps.length + ' tập vào hàng đợi'); showView('queue');
 }
 async function openXfSeries(source, id) {
@@ -958,19 +1015,63 @@ async function hgCollect(playerUrl) {
   }
   return found;
 }
-async function hgDownloadEpisode(seriesId, ep, seriesTitle, cover, quiet, prot) {
-  // Tập MỞ trên web (có mã v1_...): thử trước kênh web chính thức fallback-play-info —
-  // trả file MP4 360p trọn tập, tải thẳng, không cần kênh app (kênh app đang bị cổng
-  // phát trả rỗng) và không cần mở trang bắt luồng.
-  if (ep.vid) {
+// Hỏi người dùng cách tải cho tập MỞ (có bản web 360p lấy ngay): tải nhanh 360p
+// hay chờ kênh app lấy bản cao (tới 1080p). Trả 'fast' | 'high' | null (đóng hộp).
+let hgQualityResolve = null;
+function hgAskQuality(openCount) {
+  return new Promise((resolve) => {
+    hgQualityResolve = resolve;
+    $('#hg-quality-text').innerHTML = openCount > 1
+      ? 'Có <b>' + openCount + ' tập mở</b> tải được ngay qua kênh web ở <b>360p</b>. Muốn bản đẹp hơn (tới <b>1080p</b>) thì app phải lấy qua kênh app — chậm hơn vài giây mỗi tập.'
+      : 'Tập này tải được ngay qua kênh web ở <b>360p</b>. Muốn bản đẹp hơn (tới <b>1080p</b>) thì app phải lấy qua kênh app — chậm hơn vài giây.';
+    $('#hg-quality-modal').classList.remove('hidden');
+  });
+}
+function hgQualityDone(v) {
+  $('#hg-quality-modal').classList.add('hidden');
+  if (hgQualityResolve) { const r = hgQualityResolve; hgQualityResolve = null; r(v); }
+}
+$('#hg-quality-fast').addEventListener('click', () => hgQualityDone('fast'));
+$('#hg-quality-high').addEventListener('click', () => hgQualityDone('high'));
+$('#hg-quality-x').addEventListener('click', () => hgQualityDone(null));
+// Lớp chờ dùng CHUNG cả app (trước đây chỉ có ở kênh app của Hongguo): mỗi lần bấm
+// tải/phân tích mà phải chờ mạng vài giây đều hiện thẻ này — không có nó, bấm xong
+// màn hình đứng im, người dùng tưởng app không tải được.
+let waitCount = 0;
+function waitShow(text) {
+  waitCount++;
+  if (text) $('#app-loading-text').textContent = text;
+  $('#app-loading').classList.remove('hidden');
+}
+function waitHide() {
+  waitCount = Math.max(0, waitCount - 1);
+  if (!waitCount) $('#app-loading').classList.add('hidden');
+}
+async function hgDownloadEpisode(seriesId, ep, seriesTitle, cover, quiet, prot, pref) {
+  // Tập MỞ trên web (có mã v1_...): kênh web chính thức fallback-play-info trả file
+  // MP4 360p trọn tập, tải thẳng ngay. Người dùng được chọn: nhanh 360p hay chờ
+  // kênh app lấy bản cao. Tải lẻ thì hỏi từng lần; tải cả bộ hỏi 1 lần ở dlEps
+  // rồi truyền pref xuống.
+  const hgTryFallback = async () => {
     try {
       const f = await window.api.hongguoFallback(ep.vid);
       if (f && f.url) {
         await window.api.enqueue({ url: ep.playerUrl, platform: 'hongguo', title: seriesTitle + ' — ' + ep.title, thumbnail: cover || '', quality: 360, directUrl: f.url, minDur: 25, id: 'hongguo-' + seriesId + '-' + ep.n });
-        if (!quiet) toast('Đã thêm ' + ep.title + ' vào hàng đợi tải (kênh web 360p)');
         return true;
       }
     } catch (e) { try { window.api.grabLog({ kind: 'hg-fallback-fail', series: String(seriesId), ep: ep.n, msg: e.message }); } catch (_) {} }
+    return false;
+  };
+  let mode = pref || null;
+  if (ep.vid) {
+    if (!mode && !quiet) mode = await hgAskQuality(1);
+    if (mode === null && !quiet) return false; // người dùng đóng hộp chọn
+    if (mode !== 'high') {
+      if (await hgTryFallback()) {
+        if (!quiet) toast('Đã thêm ' + ep.title + ' vào hàng đợi tải (kênh web 360p)');
+        return true;
+      }
+    }
   }
   // Đường chính cho MỌI tập Hongguo: kênh API của app Hongguo bằng thiết bị khách
   // ẩn danh — lấy file gốc kèm khoá mã hoá, main tự giải mã ngay trong lúc tải.
@@ -979,7 +1080,9 @@ async function hgDownloadEpisode(seriesId, ep, seriesTitle, cover, quiet, prot) 
   // đường bắt luồng trong trình duyệt chỉ còn là dự phòng cho bộ không mã hoá.
   try {
     if (!quiet) toast('Đang lấy luồng ' + ep.title + '…');
-    const r = await window.api.hongguoResolve(seriesId, ep.n);
+    waitShow(mode === 'high' ? 'Đang lấy ' + ep.title + ' qua kênh app — bản chất lượng cao, có thể mất vài giây…' : 'Đang lấy luồng ' + ep.title + '…');
+    let r;
+    try { r = await window.api.hongguoResolve(seriesId, ep.n); } finally { waitHide(); }
     await window.api.enqueue({ url: ep.playerUrl, platform: 'hongguo', title: seriesTitle + ' — ' + ep.title, thumbnail: cover || '', quality: 1080, directUrl: r.url, audioUrl: r.audioUrl || undefined, decKey: r.decKey || undefined, ua: r.ua || undefined, minDur: 25, id: 'hongguo-' + seriesId + '-' + ep.n });
     if (r.capped) toast('Đã thêm ' + ep.title + ' vào hàng đợi — nguồn chỉ có tối đa ' + (r.definition || (r.height + 'p')) + ', đang tải bản ' + (r.definition || (r.height + 'p')), 5600);
     else toast('Đã thêm ' + ep.title + ' vào hàng đợi tải');
@@ -987,6 +1090,12 @@ async function hgDownloadEpisode(seriesId, ep, seriesTitle, cover, quiet, prot) 
   } catch (e) {
     try { window.api.grabLog({ kind: 'hg-api-fail', series: String(seriesId), ep: ep.n, msg: e.message }); } catch (_) {}
     if (prot || ep.viaApi) { toast('Chưa lấy được ' + ep.title + ': ' + e.message); return false; }
+    // Đã chọn bản cao mà kênh app không lấy được: lùi về bản web 360p trước khi
+    // mở trình duyệt bắt luồng — thà có tập chất lượng thấp còn hơn không có.
+    if (ep.vid && mode === 'high' && await hgTryFallback()) {
+      toast('Kênh app không lấy được ' + ep.title + ' — đã tải bản web 360p thay thế');
+      return true;
+    }
     return hgGrabEpisode(ep, seriesTitle, cover, quiet);
   }
 }
@@ -1176,8 +1285,9 @@ $('#bw-fresh').addEventListener('click', async () => {
 
 // Tác giả của app — Tiến Thuận (hàng ở cuối Cài đặt + mục Tác giả)
 $('#set-author-fb').addEventListener('click', () => window.api.openExternal('https://www.facebook.com/tienthuan.official'));
-$('#set-author-donate').addEventListener('click', () => window.api.openExternal('https://donate.stripe.com/eVqeVe2bs2I12zy0fSgA800'));
-$('#side-donate').addEventListener('click', () => window.api.openExternal('https://donate.stripe.com/eVqeVe2bs2I12zy0fSgA800'));
+$('#set-author-donate').addEventListener('click', () => openDonateChoice());
+$('#side-donate').addEventListener('click', () => openDonateChoice());
+$('#side-ttsfree').addEventListener('click', () => { if (TTSFREE_URL) window.api.openExternal(TTSFREE_URL); });
 
 // ---------- Trang profile tác giả ----------
 function openProfile(a) {
@@ -1197,10 +1307,12 @@ function openProfile(a) {
     '<p>Xin chào, mình là <b>Tiến Thuận</b> — người thiết kế và phát triển VidHoa.</p>' +
     '<p>VidHoa ra đời từ một nhu cầu rất thật: xem và lưu lại những video hay trên các nền tảng Trung Quốc — Douyin, Bilibili, Xiaohongshu, Kuaishou, Hongguo… — mà <b>không cần tài khoản, không cần đăng nhập</b>. Chỉ cần dán link hoặc lướt ngay trong app, bấm một nút là video về máy, nguyên chất lượng.</p>' +
     '<p>Bên cạnh VidHoa, mình còn phát triển VietScan (quét tài liệu, nhận dạng chữ và dịch giấy tờ Việt – Nhật) và <b>VoxStudio</b> — nền tảng <b>lồng tiếng phim, làm video review phim và tạo giọng đọc AI đủ mọi phong cách</b> (xem tại <a class="p-link" id="pf-vox" href="#">voxstudio.vn</a>) — đều theo một triết lý chung: làm app gọn, nhanh, tôn trọng người dùng, không quảng cáo rác, không ép đăng nhập.</p>' +
+    '<p>Mới nhất là <b>TTSFree</b> — trang web <b>chuyển văn bản thành giọng nói tiếng Việt miễn phí</b>: dán văn bản vào là nghe giọng đọc tự nhiên, tải về dùng ngay, không cần đăng ký, không cần cài đặt (dùng thử tại <a class="p-link" id="pf-tts" href="#">ttsfree.net</a>).</p>' +
     '<p>Mọi góp ý, báo lỗi hay đề xuất tính năng mới, cứ nhắn cho mình qua Facebook — mình đọc hết và sửa thật. Cảm ơn bạn đã dùng VidHoa!</p></div>' : '') +
     '<div class="profile-card">' +
     '<div class="profile-row"><span class="p-label">Facebook</span><span class="p-value"><a class="p-link" id="pf-link" href="#">' + esc(a.url) + '</a></span></div>' +
     (isOwner ? '<div class="profile-row"><span class="p-label">Website</span><span class="p-value"><a class="p-link" id="pf-vox2" href="#">VoxStudio · voxstudio.vn</a></span></div>' : '') +
+    (isOwner ? '<div class="profile-row"><span class="p-label">TTSFree</span><span class="p-value"><a class="p-link" id="pf-tts2" href="#">ttsfree.net · Chuyển văn bản thành giọng nói miễn phí</a></span></div>' : '') +
     (isOwner ? '<div class="profile-row"><span class="p-label">Ủng hộ</span><span class="p-value"><a class="p-link" id="pf-donate" href="#">Ủng hộ VidHoa qua Stripe — trả bằng thẻ, tuỳ tâm</a></span></div>' : '') +
     (isOwner ? '<div class="profile-row"><span class="p-label">Ứng dụng</span><span class="p-value">VidHoa — tải video đa nền tảng Trung Quốc, không cần đăng nhập</span></div>' : '') +
     '<div class="profile-row"><span class="p-label">Theo dõi từ</span><span class="p-value">' + (a.addedAt ? new Date(a.addedAt).toLocaleDateString('vi-VN') : '—') + '</span></div>' +
@@ -1212,8 +1324,12 @@ function openProfile(a) {
   if (pfVox) pfVox.addEventListener('click', (e) => { e.preventDefault(); window.api.openExternal('https://voxstudio.vn'); });
   const pfVox2 = $('#pf-vox2');
   if (pfVox2) pfVox2.addEventListener('click', (e) => { e.preventDefault(); window.api.openExternal('https://voxstudio.vn'); });
+  const pfTts = $('#pf-tts');
+  if (pfTts) pfTts.addEventListener('click', (e) => { e.preventDefault(); window.api.openExternal('https://ttsfree.net'); });
+  const pfTts2 = $('#pf-tts2');
+  if (pfTts2) pfTts2.addEventListener('click', (e) => { e.preventDefault(); window.api.openExternal('https://ttsfree.net'); });
   const pfDonate = $('#pf-donate');
-  if (pfDonate) pfDonate.addEventListener('click', (e) => { e.preventDefault(); window.api.openExternal('https://donate.stripe.com/eVqeVe2bs2I12zy0fSgA800'); });
+  if (pfDonate) pfDonate.addEventListener('click', (e) => { e.preventDefault(); openDonateChoice(); });
 }
 
 // (Thẻ tác giả đã bỏ khỏi Trang chủ cho gọn — thông tin tác giả nằm ở mục Tác giả.)
