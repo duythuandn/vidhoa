@@ -16,9 +16,10 @@ CSC_IDENTITY_AUTO_DISCOVERY=false npm run dist:mac
 ```
 
 - Biến `CSC_IDENTITY_AUTO_DISCOVERY=false` là bắt buộc khi chưa có chứng chỉ Apple: nó bảo công cụ đóng gói "cứ build không chữ ký", tránh lỗi tự tìm chứng chỉ rồi dừng giữa chừng.
-- Kết quả nằm trong thư mục `dist/`:
+- Kết quả nằm trong thư mục `dist/` (lệnh `dist:mac` build cả 2 kiến trúc):
   - `VidHoa-<phiên bản>-arm64.dmg` — cho Mac chip Apple Silicon (M1/M2/M3/M4)
   - `VidHoa-<phiên bản>-x64.dmg` — cho Mac chip Intel
+- Yêu cầu máy khách: **macOS 13 trở lên** (từ bản 1.10.0). Máy macOS 12 trở xuống dùng bản 1.9.88.
 - Gửi cho khách đúng bản theo chip máy của họ. Không chắc thì hỏi khách: menu Apple () → "Giới thiệu về máy Mac này" — dòng Chip/Processor cho biết loại nào.
 
 ### 2. Đóng gói bản Windows (.exe)
@@ -88,5 +89,7 @@ Giai đoạn thử nghiệm / khách quen: dùng Phần B và C là đủ. Khi b
 
 ## Ghi chú kỹ thuật
 
-- App đang dùng Electron 39 — đã tránh được lỗi macOS gắn cờ "phần mềm độc hại" và tự quăng vào Thùng rác như các bản Electron cũ (đã kiểm chứng trên máy anh ngày 28/11/2026).
+- App đang dùng Electron 45.7.0 (từ bản 1.10.0) — dòng còn được vá bảo mật; Electron 39 đã hết vá sau 39.8.10. Electron 45 yêu cầu **macOS 13 trở lên**: máy macOS 12 trở xuống giữ bản 1.9.88, ghi rõ trong ghi chú phát hành và không xoá release 1.9.88.
+- Phát hành: đính kèm trực tiếp 2 file .dmg (arm64 + x64) và bộ Windows (.exe + latest.yml + .exe.blockmap) lên GitHub Release — không đính kèm file zip artifact (VidHoa-mac.zip/VidHoa-windows.zip) như các bản cũ.
+- CI dùng `npm ci`: mỗi lần đổi version/dependency phải commit kèm `package-lock.json` mới, nếu không workflow sẽ lỗi.
 - Mỗi lần xuất bản mới: tăng số phiên bản trong `package.json` trước khi đóng gói để tên file .dmg/.exe không trùng bản cũ.

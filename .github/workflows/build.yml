@@ -12,16 +12,26 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: npm install
+          cache: npm
+      # npm ci: cài đúng package-lock.json đã commit (bản phát hành tái lập được).
+      # Lưu ý: package-lock.json phải được commit cùng package.json mỗi lần đổi version.
+      - run: npm ci
       - env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        # dist:mac build cả 2 arch: VidHoa-<version>-arm64.dmg + VidHoa-<version>-x64.dmg
         run: npm run dist:mac -- --publish never
+      - name: Kiểm tra đủ 2 file dmg (arm64 + x64)
+        run: |
+          ls -la dist/
+          test "$(ls dist/*.dmg | wc -l | tr -d ' ')" = "2"
+          ls dist/*-arm64.dmg dist/*-x64.dmg
       - uses: actions/upload-artifact@v4
         with:
           name: VidHoa-mac
+          # Khi phát hành: tải artifact này về, giải nén rồi đính kèm 2 file .dmg
+          # TRỰC TIẾP lên Release (không đính kèm file zip artifact).
           path: |
             dist/*.dmg
-            dist/latest-mac.yml
           if-no-files-found: error
   windows:
     runs-on: windows-latest
@@ -30,11 +40,16 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: npm install
+          cache: npm
+      - run: npm ci
       - run: npm run dist:win -- --publish never
+      - name: Liệt kê file đóng gói Windows
+        run: Get-ChildItem dist
       - uses: actions/upload-artifact@v4
         with:
           name: VidHoa-windows
+          # Khi phát hành: đính kèm exe + blockmap + latest.yml TRỰC TIẾP lên
+          # Release (auto-update Windows cần 3 file này; không đính kèm zip).
           path: |
             dist/*.exe
             dist/latest.yml

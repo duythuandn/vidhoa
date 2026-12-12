@@ -8,9 +8,10 @@ VidHoa kéo toàn bộ video của một tác giả / một bộ phim về app d
 
 ## Ủng hộ (Donate)
 
-VidHoa miễn phí và mã nguồn mở. Nếu app hữu ích với bạn, có thể ủng hộ tác giả một ly cà phê qua Stripe (trả bằng thẻ quốc tế, nhập số tiền tuỳ tâm — nhập được cả VND lẫn JPY):
+VidHoa miễn phí và mã nguồn mở. Nếu app hữu ích với bạn, có thể ủng hộ tác giả một ly cà phê qua Stripe (trả bằng thẻ quốc tế, nhập số tiền tuỳ tâm):
 
-**[Ủng hộ VidHoa qua Stripe](https://donate.stripe.com/eVqeVe2bs2I12zy0fSgA800)**
+- Ủng hộ bằng **VNĐ**: **[donate.stripe.com — VNĐ](https://donate.stripe.com/9B64gAcQ66Yh7TSfaMgA801)**
+- Ủng hộ bằng **yên Nhật (¥)**: **[donate.stripe.com — JPY](https://donate.stripe.com/eVqeVe2bs2I12zy0fSgA800)**
 
 ## Ảnh chụp màn hình
 
@@ -57,7 +58,7 @@ Miễn phí hoàn toàn và mã nguồn mở. App tự tải yt-dlp và ffmpeg �
 Các nền tảng này chặn phiên khách ngay ở tầng máy chủ và bắt đăng nhập bằng tài khoản thật. VidHoa giữ nguyên tắc chỉ dùng phiên khách nên không hỗ trợ — đây là giới hạn của nền tảng, không phải lỗi của app.
 
 **VidHoa chạy trên hệ điều hành nào?**
-macOS (chip Apple Silicon và Intel) và Windows. Tải bản cài mới nhất ở mục Releases của repo này.
+macOS **13 Ventura trở lên** (chip Apple Silicon và Intel) và Windows 10/11 (64-bit). Từ bản 1.10.0, máy Mac chạy macOS 12 trở xuống không dùng được bản mới — hãy giữ nguyên bản 1.9.88. Tải bản cài ở mục Releases của repo này.
 
 **Is there an English summary?**
 VidHoa is a free, open-source desktop app (macOS + Windows) to download videos from Chinese platforms — Douyin, Bilibili, Kuaishou — and full short-drama series from Hongguo （红果短剧）, Xifan （西饭） and Hema （河马剧场） — with no account and no login: everything runs on an anonymous guest session. Paste a link, pull a whole channel or series, and download everything as MP4.
@@ -77,10 +78,18 @@ VidHoa is a free, open-source desktop app (macOS + Windows) to download videos f
 
 Vào mục **[Releases](../../releases)** của repo này để tải bản mới nhất:
 
-- macOS: `VidHoa-<version>-arm64.dmg` (Mac chip Apple M1/M2/M3...) hoặc `VidHoa-<version>-x64.dmg` (Mac Intel)
-- Windows: `VidHoa-Setup-<version>.exe`
+- macOS 13 trở lên: `VidHoa-<version>-arm64.dmg` (Mac chip Apple M1/M2/M3/M4) hoặc `VidHoa-<version>-x64.dmg` (Mac Intel). Không chắc máy mình chip gì: menu Apple () → "Giới thiệu về máy Mac này" — dòng Chip/Processor cho biết.
+- Windows 10/11 (64-bit): `VidHoa-Setup-<version>.exe`
 
-App chưa có chữ ký số nên lần mở đầu tiên hệ điều hành sẽ cảnh báo — xem cách qua trong file hướng dẫn cài đặt đi kèm trong app (mục Cài đặt → Hướng dẫn cài đặt) hoặc [HUONG-DAN-DONG-GOI-VA-CAI-DAT.md](HUONG-DAN-DONG-GOI-VA-CAI-DAT.md).
+> ⚠️ **Máy Mac chạy macOS 12 trở xuống: đừng cài bản 1.10.0 trở lên** (app sẽ không mở được). Hãy giữ nguyên bản [1.9.88](../../releases/tag/v1.9.88) đang dùng tốt.
+
+> ⚠️ **Mac báo "VidHoa bị hỏng, nên chuyển vào Thùng rác"?** App chưa ký Apple nên macOS gắn cờ cách ly — không phải hỏng thật. Mở Terminal, chạy lệnh sau rồi mở lại app:
+>
+> ```bash
+> xattr -dr com.apple.quarantine /Applications/VidHoa.app
+> ```
+
+App chưa có chữ ký số nên lần mở đầu tiên hệ điều hành sẽ cảnh báo — cách qua từng trường hợp xem trong file hướng dẫn cài đặt đi kèm trong app (mục Cài đặt → Hướng dẫn cài đặt) hoặc [HUONG-DAN-DONG-GOI-VA-CAI-DAT.md](HUONG-DAN-DONG-GOI-VA-CAI-DAT.md).
 
 ## Hướng dẫn
 
@@ -105,7 +114,7 @@ npm run dist:mac   # .dmg (arm64 + x64) — cần biến CSC_IDENTITY_AUTO_DISCO
 npm run dist:win   # .exe (nên chạy trên máy Windows)
 ```
 
-Repo có sẵn GitHub Actions (`.github/workflows/build.yml`): vào tab **Actions → Build VidHoa → Run workflow** là máy chủ GitHub tự build cả .dmg lẫn .exe và để ở mục **Artifacts**.
+Repo có sẵn GitHub Actions (`.github/workflows/build.yml`): vào tab **Actions → Build VidHoa → Run workflow** là máy chủ GitHub tự build 2 file .dmg (arm64 + x64) lẫn .exe và để ở mục **Artifacts**. Khi phát hành, đính kèm các file .dmg/.exe (kèm `latest.yml` + `.exe.blockmap` cho tự cập nhật Windows) **trực tiếp** lên Release — không đính kèm file zip artifact.
 
 ## Cấu trúc dự án
 

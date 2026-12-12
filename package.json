@@ -31,12 +31,7 @@
           "target": "dmg"
         }
       ],
-      "extraResources": [
-        {
-          "from": "build/sdk-playback/darwin-arm64/hongguo-sdk-playback",
-          "to": "sdk-playback/hongguo-sdk-playback"
-        }
-      ]
+      "minimumSystemVersion": "13.0"
     },
     "nsis": {
       "allowToChangeInstallationDirectory": true,
@@ -62,24 +57,24 @@
       }
     ]
   },
-  "description": "VidHoa — Tải video đa nền tảng Trung Quốc (Douyin, Bilibili, Xiaohongshu, Kuaishou), không cần đăng nhập",
+  "description": "VidHoa — Tải video đa nền tảng Trung Quốc (Douyin, Bilibili, Hongguo, Kuaishou), không cần đăng nhập",
   "dependencies": {
     "electron-updater": "^6.3.9"
   },
   "devDependencies": {
-    "electron": "^39.2.7",
-    "electron-builder": "24.13.3"
+    "electron": "45.7.0",
+    "electron-builder": "26.18.0"
   },
-  "license": "UNLICENSED",
+  "license": "MIT",
   "main": "src/main/main.js",
   "name": "vidhoa",
   "private": true,
   "scripts": {
-    "dist:all": "electron-builder --mac dmg --win nsis",
-    "dist:mac": "electron-builder --mac dmg",
+    "dist:all": "electron-builder --mac dmg --arm64 --x64 --win nsis",
+    "dist:mac": "electron-builder --mac dmg --arm64 --x64",
     "dist:win": "electron-builder --win nsis",
     "start": "electron .",
     "test:engine": "node test/test-engine.js"
   },
-  "version": "1.9.88"
+  "version": "1.10.0"
 }

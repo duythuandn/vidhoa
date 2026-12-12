@@ -2,11 +2,13 @@
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 let S = { queue: [], library: [], authors: [], history: [], settings: {} };
+let CUR_VER = ''; // version thật của app, main process gửi kèm state (app.getVersion())
 let currentSeries = null; // {platform, platformName, url, channelTitle, entries, uploader}
 let probeQuality = 1080;
 
 function toast(msg, ms = 3400) { const t = $('#toast'); t.textContent = String(msg || '').replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/, ''); t.classList.remove('hidden'); clearTimeout(t._h); t._h = setTimeout(() => t.classList.add('hidden'), ms); }
 function esc(s) { return String(s || '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+function pctOf(j) { return Math.max(0, Math.min(100, Math.round(Number(j && j.percent) || 0))); }
 function httpsImg(u) { u = String(u || ''); if (u.startsWith('//')) return 'https:' + u; return u.replace(/^http:\/\//i, 'https://'); }
 function fmtDur(sec) { if (!sec) return ''; sec = Math.round(sec); const m = Math.floor(sec / 60), s = sec % 60; return m + ':' + String(s).padStart(2, '0'); }
 function platName(id) { return ({ douyin: 'Douyin', bilibili: 'Bilibili', xiaohongshu: 'Xiaohongshu', kuaishou: 'Kuaishou', weibo: 'Weibo', tiktok: 'TikTok', youtube: 'YouTube', acfun: 'AcFun', qq: 'Tencent Video', iqiyi: 'iQIYI', mgtv: 'MGTV', youku: 'Youku', hongguo: 'Hongguo', xifan: 'Tây Phạn', hema: 'Hà Mã', facebook: 'Facebook' })[id] || id; }
@@ -197,6 +199,8 @@ $('#series-back').addEventListener('click', () => showView('home'));
 
 // ---------- Render chính ----------
 function render() {
+  // nhãn version góc dưới trái: đọc từ version thật, không ghi cứng trong HTML
+  if (S.appVersion && S.appVersion !== CUR_VER) { CUR_VER = S.appVersion; const sv = $('.side-ver'); if (sv) sv.textContent = 'v' + CUR_VER; if (typeof renderUpdate === 'function') renderUpdate(); }
   // badge hàng đợi
   const active = S.queue.filter((j) => j.status === 'queued' || j.status === 'downloading').length;
   $('#queue-badge').textContent = active; $('#queue-badge').classList.toggle('hidden', !active);
@@ -218,7 +222,7 @@ function render() {
 
   const dl = S.queue.filter((j) => j.status === 'downloading');
   $('#home-downloading').innerHTML = dl.length ? dl.map((j) =>
-    '<div class="dl-row"><div>' + esc(j.title) + '</div><div class="progress"><div style="width:' + (j.percent || 0) + '%"></div></div><div class="muted small">' + (j.percent || 0) + '% · ' + esc(j.speed || '') + (j.eta ? ' · còn ' + esc(j.eta) : '') + '</div></div>').join('')
+    '<div class="dl-row"><div>' + esc(j.title) + '</div><div class="progress"><div style="width:' + pctOf(j) + '%"></div></div><div class="muted small">' + (j.phase === 'processing' ? 'Đang xử lý video... ' : '') + pctOf(j) + '%' + (j.speed ? ' · ' + esc(j.speed) : '') + (j.eta ? ' · còn ' + esc(j.eta) : '') + '</div></div>').join('')
     : '<p class="empty">Không có tải nào đang chạy.</p>';
 
   // Thư viện
@@ -259,9 +263,9 @@ function render() {
   $('#queue-list').innerHTML = S.queue.length ? S.queue.map((j) =>
     '<div class="queue-row">' + (j.thumbnail ? '<img src="' + esc(j.thumbnail) + '" alt="">' : '') +
     '<div class="q-main"><div class="q-title">' + esc(j.title || j.url) + '</div>' +
-    '<div class="progress' + (j.status === 'done' ? ' done' : '') + '"><div style="width:' + (j.percent || 0) + '%"></div></div>' +
-    '<div class="muted small">' + (j.percent || 0) + '%' + (j.speed ? ' · ' + esc(j.speed) : '') + (j.eta ? ' · còn ' + esc(j.eta) : '') + (j.error ? ' · <span class="status-err">' + esc(j.error) + '</span>' : '') + (j.note ? '<br><span class="status-warn">' + esc(j.note) + '</span>' : '') + '</div></div>' +
-    '<span class="plat">' + platName(j.platform) + '</span><span class="muted">' + qs[j.status] + '</span>' +
+    '<div class="progress' + (j.status === 'done' ? ' done' : '') + '"><div style="width:' + pctOf(j) + '%"></div></div>' +
+    '<div class="muted small">' + pctOf(j) + '%' + (j.speed ? ' · ' + esc(j.speed) : '') + (j.eta ? ' · còn ' + esc(j.eta) : '') + (j.error ? ' · <span class="status-err">' + esc(j.error) + '</span>' : '') + (j.note ? '<br><span class="status-warn">' + esc(j.note) + '</span>' : '') + '</div></div>' +
+    '<span class="plat">' + platName(j.platform) + '</span><span class="muted">' + (j.status === 'downloading' && j.phase === 'processing' ? 'Đang xử lý video...' : qs[j.status]) + '</span>' +
     (j.status === 'downloading' ? '<button class="btn-quiet" data-pause="' + j.id + '">Tạm dừng</button>' : '') +
     ((j.status === 'paused' || j.status === 'error') ? '<button class="btn-quiet" data-resume="' + j.id + '">Tải tiếp</button>' : '') +
     (j.status === 'done' && j.file ? '<button class="btn-quiet" data-openf="' + esc(j.file) + '">Mở thư mục</button>' : '') +
@@ -326,7 +330,7 @@ $('#set-dir-pick').addEventListener('click', async () => { const d = await windo
 $('#set-guide').addEventListener('click', () => window.api.openGuide());
 
 // ---------- Cập nhật ----------
-const CUR_VER = (($('.side-ver') || {}).textContent || '').replace(/^v/, '');
+// CUR_VER khai báo ở đầu file, cập nhật trong render() từ state.appVersion.
 let updPhase = 'idle', updVer = '', updPct = 0, updToastShown = false;
 function renderUpdate() {
   const desc = $('#set-update-desc'); const btn = $('#set-update-btn');
@@ -990,7 +994,10 @@ async function openHmSeries(id) {
   } catch (e) { $('#series-head').innerHTML = '<p class="empty status-err">Không mở được bộ này: ' + esc(e.message) + '</p>'; }
 }
 
-function hgPickCands(net) {
+function hgPickCands(net, since) {
+  // Chỉ lấy luồng xuất hiện TỪ LÚC mở trang tập này — media của tập trước còn
+  // trong bộ nhớ 10 phút không được bắt nhầm khi trang tập mới lỗi/chậm.
+  if (since) net = (net || []).filter((m) => (m.lastAt || 0) >= since);
   // Bỏ link xem thử 10 giây /video/public/. Luồng của Hongguo có 2 dạng: (1) file .mp4
   // nguyên; (2) DASH track rời — URL KHÔNG đuôi, hình ở ".../media-video-avc1/" và tiếng
   // ở ".../media-audio-und-mp4a/" (đã đo thật 28/11: đều là file mp4/audio hoàn chỉnh,
@@ -1007,11 +1014,12 @@ function hgPickCands(net) {
 async function hgCollect(playerUrl) {
   // Mở trang xem trong phiên khách rồi CHỜ luồng thật xuất hiện ở tầng mạng (hỏi lại
   // mỗi 2 giây, tối đa ~18 giây) thay vì chờ cứng một mốc — trang chậm cũng không trượt.
+  const since = Date.now() - 1000;
   showView('browser'); bwOpen(playerUrl);
   let found = { list: [], audioUrl: '' };
   for (let i = 0; i < 8 && !found.list.length; i++) {
     await hgSleep(i === 0 ? 4000 : 2000);
-    try { found = hgPickCands(await window.api.browseMedia()); } catch (_) {}
+    try { found = hgPickCands(await window.api.browseMedia(), since); } catch (_) {}
   }
   return found;
 }
@@ -1056,7 +1064,7 @@ async function hgDownloadEpisode(seriesId, ep, seriesTitle, cover, quiet, prot, 
     try {
       const f = await window.api.hongguoFallback(ep.vid);
       if (f && f.url) {
-        await window.api.enqueue({ url: ep.playerUrl, platform: 'hongguo', title: seriesTitle + ' — ' + ep.title, thumbnail: cover || '', quality: 360, directUrl: f.url, minDur: 25, id: 'hongguo-' + seriesId + '-' + ep.n });
+        await window.api.enqueue({ url: ep.playerUrl, platform: 'hongguo', title: seriesTitle + ' — ' + ep.title, thumbnail: cover || '', quality: 360, directUrl: f.url, hgResolve: { fallbackVid: ep.vid }, minDur: 25, id: 'hongguo-' + seriesId + '-' + ep.n });
         return true;
       }
     } catch (e) { try { window.api.grabLog({ kind: 'hg-fallback-fail', series: String(seriesId), ep: ep.n, msg: e.message }); } catch (_) {} }
@@ -1083,7 +1091,7 @@ async function hgDownloadEpisode(seriesId, ep, seriesTitle, cover, quiet, prot, 
     waitShow(mode === 'high' ? 'Đang lấy ' + ep.title + ' qua kênh app — bản chất lượng cao, có thể mất vài giây…' : 'Đang lấy luồng ' + ep.title + '…');
     let r;
     try { r = await window.api.hongguoResolve(seriesId, ep.n); } finally { waitHide(); }
-    await window.api.enqueue({ url: ep.playerUrl, platform: 'hongguo', title: seriesTitle + ' — ' + ep.title, thumbnail: cover || '', quality: 1080, directUrl: r.url, audioUrl: r.audioUrl || undefined, decKey: r.decKey || undefined, ua: r.ua || undefined, minDur: 25, id: 'hongguo-' + seriesId + '-' + ep.n });
+    await window.api.enqueue({ url: ep.playerUrl, platform: 'hongguo', title: seriesTitle + ' — ' + ep.title, thumbnail: cover || '', quality: 1080, directUrl: r.url, audioUrl: r.audioUrl || undefined, decKey: r.decKey || undefined, ua: r.ua || undefined, hgResolve: { seriesId: String(seriesId), epN: ep.n }, minDur: 25, id: 'hongguo-' + seriesId + '-' + ep.n });
     if (r.capped) toast('Đã thêm ' + ep.title + ' vào hàng đợi — nguồn chỉ có tối đa ' + (r.definition || (r.height + 'p')) + ', đang tải bản ' + (r.definition || (r.height + 'p')), 5600);
     else toast('Đã thêm ' + ep.title + ' vào hàng đợi tải');
     return true;

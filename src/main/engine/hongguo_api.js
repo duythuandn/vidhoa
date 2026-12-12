@@ -13,7 +13,6 @@ const zlib = require('node:zlib');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
-const { execFile } = require('node:child_process');
 
 // ---------- byte helpers ----------
 const u32 = (v) => v >>> 0;
@@ -646,61 +645,24 @@ function pickStream(streams) {
   const pref = avc.length ? avc : pool;
   return pref.slice().sort((a, b) => (b.height - a.height) || (b.size - a.size))[0];
 }
-// ---------- kênh SDK (helper hongguo-sdk-playback) ----------
-// Khi cả 7 route API đều bị cổng phát trả rỗng (đợt chặn diện rộng), đường duy nhất
-// còn lấy được mô hình phát là helper SDK: nó chạy lõi vân tay SDK thật, đổi SDI
-// token rồi mới xin phát — chính là kênh cứu của dự án hongguo-drama. Giao thức gọi:
-//   hongguo-sdk-playback --videos <vid,...> --cache <thư mục>
-//   -> stdout JSON { ok:true, models:{ <vid>: <video_model> }, userAgent }
-function sdkHelperCandidates() {
-  const dir = process.platform === 'win32' ? 'win32-x64' : 'darwin-' + process.arch;
-  const bin = process.platform === 'win32' ? 'hongguo-sdk-playback.exe' : 'hongguo-sdk-playback';
-  const out = [];
-  if (process.resourcesPath) out.push(path.join(process.resourcesPath, 'sdk-playback', bin));
-  out.push(path.join(__dirname, '..', '..', '..', 'build', 'sdk-playback', dir, bin));
-  if (dataBaseDir) out.push(path.join(dataBaseDir, 'sdk-playback', bin));
-  return out;
-}
-function sdkHelperPath() {
-  for (const c of sdkHelperCandidates()) { try { if (fs.statSync(c).isFile()) return c; } catch (_) {} }
-  return '';
-}
+// ---------- kênh SDK (JS thuần, đường duy nhất cho tập khoá) ----------
+// Khi cả 7 route API đều bị cổng phát trả rỗng (đợt chặn diện rộng), đường còn
+// lấy được mô hình phát là kênh SDK: chạy lõi vân tay SDK, đổi SDI token rồi mới
+// xin phát. Từ 1.10.0 kênh này chạy hoàn toàn bằng JS (fetchViaSdkJs bên dưới) —
+// helper nhị phân hongguo-sdk-playback 26,6MB đã gỡ khỏi đóng gói mọi arch.
 async function fetchViaSdk(episodeId) {
-  // Kênh JS thuần là đường chính (mọi nền tảng, không cần file phụ); helper
-  // nhị phân chỉ còn là đường dự phòng trên máy nào còn có nó (Mac cũ).
   try { return await fetchViaSdkJs(episodeId); } catch (jsErr) {
     logFn({ kind: 'hg-sdk-js-fail', ep: String(episodeId), err: String((jsErr && jsErr.message) || jsErr).slice(0, 160) });
-    const exe = process.env.VIDHOA_SDK_FORCE_JS ? '' : sdkHelperPath();
-    if (!exe) throw jsErr;
-    try { return await fetchViaSdkBinary(exe, episodeId); } catch (_) { throw jsErr; }
+    throw jsErr;
   }
-}
-async function fetchViaSdkBinary(exe, episodeId) {
-  const cacheDir = path.join(dataBaseDir || os.tmpdir(), 'hongguo-sdk-cache');
-  fs.mkdirSync(cacheDir, { recursive: true });
-  const stdout = await new Promise((resolve, reject) => {
-    execFile(exe, ['--videos', String(episodeId), '--cache', cacheDir], { timeout: 150000, maxBuffer: 4 * 1024 * 1024, windowsHide: true }, (err, out, stderr) => {
-      if (err) { const d = String(stderr || err.message || '').replace(/\s+/g, ' ').slice(-200); const e2 = new Error('Helper SDK lỗi: ' + d); e2.sdkFail = true; reject(e2); return; }
-      resolve(String(out || ''));
-    });
-  });
-  let payload = null;
-  try { payload = JSON.parse(stdout); } catch (_) { throw new Error('Helper SDK trả dữ liệu không đọc được'); }
-  if (!payload || payload.ok !== true || !payload.models || !payload.models[String(episodeId)]) throw new Error('Helper SDK không lấy được mô hình phát của tập này');
-  logFn({ kind: 'hg-api-sdk', ep: String(episodeId) });
-  const pb = parsePlaybackModel({ data: { video_model: payload.models[String(episodeId)] } }, String(episodeId));
-  // Helper trả kèm User-Agent của phiên SDK — CDN app kiểm tra đúng UA này khi tải
-  // file (thiếu/sai là HTTP 403), phải truyền theo luồng xuống tận bước tải.
-  pb.ua = typeof payload.userAgent === 'string' ? payload.userAgent : '';
-  return pb;
 }
 
 // ---------- kênh SDK bằng JS thuần (dùng khi máy không có helper nhị phân) ----------
-// Cùng một luồng giao thức mà helper hongguo-sdk-playback thực thi, cài lại
+// Luồng giao thức SDK cài lại
 // bằng JS trên nền các nguyên liệu ký đã có trong file này: đăng ký thiết bị
 // khách (kèm cookie đăng ký) -> vật liệu SDK nhúng sẵn trong file -> đổi SDI
 // token qua cổng metasec -> xin phát trên sinfonlineb với token trong medusa.
-// Điểm khác duy nhất so với helper: proof trường 13 chỉ tính được biến thể
+// Điểm cần lưu ý: proof trường 13 chỉ tính được biến thể
 // 5/12 nên ta dời _rticket từng mili-giây cho tới khi rơi vào biến thể tính
 // được — cùng mẹo các route API V5 đang dùng (signV5WithPairs).
 const SDK_APK_URL = 'https://lf9-apk.ugapk.cn/package/apk/novelread/12267_74532/novelread_69321526a_v12267_74532_46e0_1794485793.apk?v=1794485793';
@@ -1377,7 +1339,7 @@ function sdkPreparePlayback(ctx0, mats, img, ms0, token, previousLadon, episodeI
       return { url: SDK_PLAYBACK_URL + '?' + query, headers: signed.headers, body, nextLadon: signed.nextLadon, ua: signed.headers['User-Agent'] };
     }
   }
-  throw new Error('sdk-playback: không rơi vào biến thể proof tính được');
+  throw new Error('Kênh SDK: không rơi vào biến thể proof tính được');
 }
 async function sdkSend(prepared, limit) {
   const r = await httpRaw('POST', prepared.url, prepared.headers, prepared.body, 30000);
@@ -1414,12 +1376,12 @@ async function sdkPlaybackOnce(state, episodeId) {
   state.ladon = prepared.nextLadon;
   const raw = await sdkSend(prepared, 2 * 1024 * 1024);
   const env = JSON.parse(raw.toString('utf8'));
-  if (!env || String(env.code) !== '0') throw new Error('sdk-playback: mã lỗi ' + (env && env.code));
+  if (!env || String(env.code) !== '0') throw new Error('Kênh SDK: mã lỗi ' + (env && env.code));
   const data = env.data || {};
   const entries = data['1004'] || data;
   const entry = entries && entries[String(episodeId)];
   const model = entry && entry.video_model;
-  if (model == null) throw new Error('sdk-playback: không có mô hình phát');
+  if (model == null) throw new Error('Kênh SDK: không có mô hình phát');
   const pb = parsePlaybackModel({ data: { video_model: model } }, String(episodeId));
   pb.ua = prepared.ua;
   return pb;

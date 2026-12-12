@@ -16,8 +16,21 @@ const bili = require('./engine/bilibili');
 
 // ---------- Kho dữ liệu (JSON trong userData) ----------
 function dataDir() { const d = app.getPath('userData'); fs.mkdirSync(d, { recursive: true }); return d; }
-function readJson(name, fallback) { try { return JSON.parse(fs.readFileSync(path.join(dataDir(), name), 'utf-8')); } catch (_) { return fallback; } }
-function writeJson(name, v) { fs.writeFileSync(path.join(dataDir(), name), JSON.stringify(v, null, 1)); }
+const jsonCache = {};
+function readJson(name, fallback) {
+  if (name in jsonCache) return jsonCache[name];
+  let v;
+  try { v = JSON.parse(fs.readFileSync(path.join(dataDir(), name), 'utf-8')); } catch (_) { v = fallback; }
+  jsonCache[name] = v;
+  return v;
+}
+function writeJson(name, v) {
+  jsonCache[name] = v;
+  // Ghi file tạm rồi rename: app tắt/crash giữa chừng không làm hỏng dữ liệu cũ.
+  const f = path.join(dataDir(), name);
+  fs.writeFileSync(f + '.tmp', JSON.stringify(v, null, 1));
+  fs.renameSync(f + '.tmp', f);
+}
 
 function settings() {
   return Object.assign({ downloadDir: path.join(app.getPath('downloads'), 'VidHoa'), quality: 1080, concurrency: 2, cookiesFromBrowser: '', dubaiDir: '' }, readJson('settings.json', {}));
@@ -27,10 +40,79 @@ function settings() {
 const queue = []; // {id,url,platform,title,thumbnail,status,percent,speed,eta,file,error,audioOnly,quality,proc}
 let running = 0;
 let win = null;
+let quitting = false;
 function pushState() { try { if (win && !win.isDestroyed() && win.webContents && !win.webContents.isDestroyed()) win.webContents.send('state', snapshot()); } catch (_) {} }
+// Tiến độ báo theo từng gói mạng — gộp lại tối đa ~4 lần/giây, tránh bão render
+// (trước đây mỗi chunk là một lần vẽ lại toàn bộ giao diện).
+let lastPushAt = 0; let pushTimer = null;
+function pushStateThrottled() {
+  const now = Date.now();
+  const wait = 250 - (now - lastPushAt);
+  if (wait <= 0) { lastPushAt = now; pushState(); return; }
+  if (!pushTimer) pushTimer = setTimeout(() => { pushTimer = null; lastPushAt = Date.now(); pushState(); }, wait);
+}
+// % hiển thị luôn là số nguyên 0-100, chuẩn hoá tại một chỗ duy nhất.
+function clampPercent(p) {
+  const n = Math.round(Number(p) || 0);
+  return Math.max(0, Math.min(100, n));
+}
+function reportProgress(job, p) {
+  if (!p) return;
+  if (p.percent != null) job.percent = clampPercent(p.percent);
+  if (p.phase) job.phase = p.phase;
+  if (p.phase === 'processing') { job.speed = ''; job.eta = ''; }
+  else { if (p.speed != null) job.speed = p.speed; if (p.eta != null) job.eta = p.eta; }
+  pushStateThrottled();
+}
+// Lưu hàng đợi xuống đĩa: tắt app giữa chừng không mất danh sách đang chờ.
+// Chỉ lưu job chưa xong; khi mở lại chúng ở trạng thái tạm dừng để người dùng
+// chủ động bấm tải tiếp (link ký có thể đã hết hạn — Hồng Quả tự lấy lại luồng).
+function persistQueue() {
+  try {
+    const items = queue
+      .filter((j) => ['queued', 'downloading', 'paused'].includes(j.status))
+      .map(({ proc, ...rest }) => Object.fromEntries(Object.entries(rest).filter(([k]) => !k.startsWith('_'))));
+    writeJson('queue.json', items);
+  } catch (_) {}
+}
+function loadQueue() {
+  const items = readJson('queue.json', []);
+  if (!Array.isArray(items)) return;
+  for (const it of items) {
+    if (!it || !it.id || queue.some((j) => j.id === it.id)) continue;
+    queue.push({ ...it, status: 'paused', percent: 0, speed: '', eta: '', phase: '', error: '', proc: null });
+  }
+  if (items.length) persistQueue();
+}
+// ---------- Cờ tạm dừng / hủy dùng chung ----------
+// Mọi đường tải kiểm tra cờ sau mỗi await và trước mọi fallback: tạm dừng/hủy
+// không bị "nuốt" rồi tải tiếp sau lưng người dùng.
+function jobStopped(job) { return !!(job._pauseReq || job._cancelReq || quitting); }
+function throwIfStopped(job) {
+  if (job._cancelReq || quitting) { const e = new Error('Đã hủy'); e.jobCancelled = true; throw e; }
+  if (job._pauseReq) { const e = new Error('Đã tạm dừng'); e.jobPaused = true; throw e; }
+}
+function killJobProc(job) {
+  const proc = job.proc;
+  if (!proc) return;
+  // Tiến trình con thật (yt-dlp/ffmpeg): giết cả nhóm trên POSIX để không còn
+  // ffmpeg cháu mồ côi; tay cầm hủy dạng {kill()} của engine thì gọi thẳng.
+  if (proc.pid && process.platform !== 'win32') {
+    try { process.kill(-proc.pid, 'SIGTERM'); return; } catch (_) {}
+  }
+  try { proc.kill('SIGTERM'); } catch (_) { try { proc.kill(); } catch (_) {} }
+}
+function friendlyJobError(e) {
+  const raw = String((e && e.message) || e || '');
+  const mapped = ytdlp.friendlyError(raw);
+  if (mapped) return mapped;
+  if (/^HTTP \d+$/.test(raw)) return 'Máy chủ video trả lỗi ' + raw.replace('HTTP ', '') + ' — thử lại sau.';
+  if (/ffmpeg .*lỗi (null|undefined)/.test(raw)) return 'Bước xử lý video bị dừng giữa chừng — bấm tải tiếp để thử lại.';
+  return raw || 'Tải thất bại — hãy thử lại.';
+}
 function fileUrl(p) { return 'file://' + p.split('/').map(encodeURIComponent).join('/'); }
 function snapshot() {
-  return { queue: queue.map(({ proc, ...rest }) => rest), library: readJson('library.json', []).map((x) => ({ ...x, thumbUrl: x.thumb ? fileUrl(x.thumb) : '' })), authors: readJson('authors.json', []), history: readJson('history.json', []), settings: settings() };
+  return { appVersion: app.getVersion(), queue: queue.map(({ proc, ...rest }) => Object.fromEntries(Object.entries(rest).filter(([k]) => !k.startsWith('_')))), library: readJson('library.json', []).map((x) => ({ ...x, thumbUrl: x.thumb ? fileUrl(x.thumb) : '' })), authors: readJson('authors.json', []), history: readJson('history.json', []), settings: settings() };
 }
 
 function addHistory(item) { const h = readJson('history.json', []); h.unshift(item); writeJson('history.json', h.slice(0, 500)); }
@@ -134,14 +216,43 @@ function streamCodecs(file) {
     res({ v: v ? v[1].toLowerCase() : '', a: a ? a[1].toLowerCase() : '' });
   }));
 }
+// Giai đoạn xử lý sau tải (giải mã/ghép/chuyển mã): status vẫn 'downloading' để
+// Tạm dừng/Hủy/badge giữ nguyên hành vi, chỉ thêm phase='processing' cho giao diện
+// hiện "Đang xử lý video..." kèm % thật của ffmpeg thay vì đứng yên ở "Đang tải 100%".
+function setPhase(job, phase, percent) {
+  job.phase = phase;
+  if (percent != null) job.percent = clampPercent(percent);
+  if (phase === 'processing') { job.speed = ''; job.eta = ''; }
+  pushState();
+}
+// Đọc tiến trình ffmpeg từ stderr: Duration của file vào + time= đã xử lý -> %.
+function ffmpegProgress(proc, job) {
+  let durSec = 0; let lastPct = -1;
+  proc.stderr.on('data', (d) => {
+    const s = d.toString();
+    const dm = /Duration: (\d+):(\d+):([\d.]+)/g;
+    let m; while ((m = dm.exec(s))) durSec = Math.max(durSec, (+m[1]) * 3600 + (+m[2]) * 60 + parseFloat(m[3]));
+    if (!durSec) return;
+    const tm = /time=(\d+):(\d+):([\d.]+)/.exec(s);
+    if (!tm) return;
+    const t = (+tm[1]) * 3600 + (+tm[2]) * 60 + parseFloat(tm[3]);
+    const pct = Math.min(99, Math.floor((t / durSec) * 100));
+    if (pct !== lastPct) { lastPct = pct; job.percent = pct; pushStateThrottled(); }
+  });
+}
 async function ensurePlayable(file, job) {
+  let out = '';
   try {
     if (!file || job.audioOnly || !/\.mp4$/i.test(file)) return file;
     const { v, a } = await streamCodecs(file);
+    throwIfStopped(job);
     const vBad = v && !/^(avc1|h264)$/.test(v);
     const aBad = a && !/^(aac|mp4a|mp3)$/.test(a);
+    // Codec đã chuẩn: giữ nguyên, KHÔNG reset % về 0 (trước đây gọi ensurePlayable
+    // lần 2 ở đường yt-dlp làm % nhảy 99 -> 0 -> 100 dù không xử lý gì thêm).
     if (!vBad && !aBad) return file;
-    const out = file.replace(/\.mp4$/i, '') + '.conv.mp4';
+    setPhase(job, 'processing', 0);
+    out = file.replace(/\.mp4$/i, '') + '.conv.mp4';
     grabLog({ kind: 'transcode', v, a, file: path.basename(file) });
     await new Promise((resolve, reject) => {
       const args = ['-y', '-i', file, '-map', '0:v:0', '-map', '0:a:0?'];
@@ -150,13 +261,21 @@ async function ensurePlayable(file, job) {
       args.push('-movflags', '+faststart', out);
       const proc = spawn(ytdlp.ffmpegPath(), args, { windowsHide: true });
       job.proc = proc;
+      ffmpegProgress(proc, job);
       proc.on('error', reject);
       proc.on('close', (code) => (code === 0 ? resolve() : reject(new Error('ffmpeg chuyển mã lỗi ' + code))));
     });
-    fs.unlinkSync(file);
-    fs.renameSync(out, file);
+    throwIfStopped(job);
+    // Đổi tên an toàn: gốc -> .bak, bản chuyển mã -> đích, xong mới xoá .bak.
+    // Rename hỏng giữa chừng vẫn khôi phục được file gốc.
+    const bak = file + '.bak';
+    fs.renameSync(file, bak);
+    try { fs.renameSync(out, file); } catch (e) { try { fs.renameSync(bak, file); } catch (_) {} throw e; }
+    try { fs.unlinkSync(bak); } catch (_) {}
     return file;
   } catch (e) {
+    if (out) try { fs.unlinkSync(out); } catch (_) {}
+    if (jobStopped(job)) throw e; // tạm dừng/hủy giữa lúc chuyển mã — không được báo xong
     grabLog({ kind: 'transcode-fail', err: String(e.message || e).slice(0, 140) });
     return file;
   }
@@ -272,10 +391,12 @@ function downloadChunked(url, dest, headers, onProgress, registerProc) {
   });
 }
 // Ghép hình + tiếng từ 2 file LOCAL (đã tải xong) — tức thì, không qua mạng.
-function muxLocalFiles(videoFile, audioFile, outPath, registerProc) {
+function muxLocalFiles(videoFile, audioFile, outPath, registerProc, job) {
   return new Promise((resolve, reject) => {
+    if (job) setPhase(job, 'processing', 0);
     const proc = spawn(ytdlp.ffmpegPath(), ['-y', '-i', videoFile, '-i', audioFile, '-c', 'copy', '-bsf:a', 'aac_adtstoasc', outPath], { windowsHide: true });
     if (registerProc) registerProc(proc);
+    if (job) ffmpegProgress(proc, job);
     proc.on('error', reject);
     proc.on('close', (code) => (code === 0 ? resolve(outPath) : reject(new Error('ffmpeg ghép file lỗi (mã ' + code + ')'))));
   });
@@ -329,11 +450,13 @@ function downloadPlaylist(url, outPath, referer, registerProc, audioUrl, onProgr
 
 // Giải mã CENC cho file đã tải xong (luồng Hongguo bị mã hoá): ffmpeg đọc bằng
 // -decryption_key rồi chép thẳng ra file sạch, thay thế file mã hoá.
-function decryptFile(file, decKey, referer) {
+function decryptFile(file, decKey, referer, job) {
   return new Promise((resolve, reject) => {
     const tmp = file + '.dec.mp4';
     const args = ['-y', '-rw_timeout', '20000000', '-decryption_key', decKey, '-i', file, '-c', 'copy', tmp];
+    if (job) setPhase(job, 'processing', 0);
     const proc = spawn(ytdlp.ffmpegPath(), args, { windowsHide: true });
+    if (job) { job.proc = proc; ffmpegProgress(proc, job); }
     let errTail = ''; let killed = false;
     const watchdog = setTimeout(() => { killed = true; try { proc.kill('SIGKILL'); } catch (_) {} }, 240000);
     proc.stderr.on('data', (d) => { errTail = (errTail + d.toString()).slice(-500); });
@@ -364,13 +487,34 @@ function ensureFfmpegOnce() {
 }
 
 async function runJob(job) {
-  job.status = 'downloading'; job.error = ''; pushState();
-  await ensureFfmpegOnce();
-  const s = settings();
-  const outDir = s.downloadDir;
-  const common = job.cookiesFile ? { cookiesFile: job.cookiesFile } : { cookiesFromBrowser: s.cookiesFromBrowser || undefined };
+  if (job._running) return; // không bao giờ chạy 2 lượt song song trên cùng job
+  job._running = true;
+  job._pauseReq = false; job._cancelReq = false;
+  job.status = 'downloading'; job.phase = 'downloading'; job.error = ''; pushState(); persistQueue();
+  const shouldStop = () => jobStopped(job);
+  let file = null;
   try {
-    let file;
+    await ensureFfmpegOnce();
+    throwIfStopped(job);
+    // Hồng Quả: lấy lại luồng tươi ngay lúc job bắt đầu chạy — tải cả bộ 78 tập
+    // thì link ký/khoá giải mã lấy lúc xếp hàng đã hết hạn khi tới lượt.
+    // Lấy lại hỏng thì dùng link đã lưu lúc xếp hàng như cũ.
+    if (job.hgResolve) {
+      try {
+        if (job.hgResolve.fallbackVid) {
+          const url = await hongguoFallbackUrl(job.hgResolve.fallbackVid);
+          if (url) { job.directUrl = url; job.audioUrl = undefined; job.decKey = undefined; job.ua = undefined; }
+        } else if (job.hgResolve.seriesId && job.hgResolve.epN) {
+          const r = await hongguoApiResolve(job.hgResolve.seriesId, job.hgResolve.epN);
+          if (r && r.url) { job.directUrl = r.url; job.audioUrl = r.audioUrl || undefined; job.decKey = r.decKey || undefined; job.ua = r.ua || undefined; }
+        }
+      } catch (e) { grabLog({ kind: 'hg-reresolve-fail', ep: job.hgResolve.epN || '', msg: String(e.message || e).slice(0, 140) }); }
+      throwIfStopped(job);
+    }
+    const s = settings();
+    const outDir = s.downloadDir;
+    fs.mkdirSync(outDir, { recursive: true });
+    const common = job.cookiesFile ? { cookiesFile: job.cookiesFile } : { cookiesFromBrowser: s.cookiesFromBrowser || undefined };
     if (job.directUrl) {
       // Link file trực tiếp (Kuaishou SSR, hoặc bắt từ trình duyệt nhúng khi yt-dlp không bóc được — vd Douyin).
       // TRỊ DỨT ĐIỂM vụ bắt nhầm luồng: thử lần lượt các luồng ứng viên (chính + dự phòng),
@@ -382,6 +526,9 @@ async function runJob(job) {
       // gắn Referer web vào là bị 403 — bỏ Referer, chỉ mang UA.
       const referer = job.ua ? '' : ({ douyin: 'https://www.douyin.com/', xiaohongshu: 'https://www.xiaohongshu.com/', kuaishou: 'https://www.kuaishou.com/', bilibili: 'https://www.bilibili.com/', hongguo: 'https://hongguoduanju.com/', web: '' }[job.platform] || '');
       const outPath = path.join(outDir, safe + ' [' + job.id + '].mp4');
+      // Tải vào file .part rồi mới đổi tên sang file đích: tải lại hỏng/tạm dừng
+      // không phá file tốt đã có, không để file dở mang tên thật trong thư mục tải.
+      const workPath = outPath + '.part.mp4';
       let cands = [job.directUrl, ...((job.altUrls || []).filter((u) => u && u !== job.directUrl))].slice(0, 4);
       // Trang phát hình/tiếng rời (Douyin): luồng hình media-video-* và luồng tiếng media-audio-*
       // phải đi CẶP — hình làm luồng chính, tiếng truyền kèm để ffmpeg ghép. Bắt tiếng làm luồng
@@ -397,79 +544,103 @@ async function runJob(job) {
       }
       let lastErr = null; let badFile = null;
       file = null;
-      for (const cand of cands) {
-        try {
-          const isStream = /\.(m3u8|mpd)(\?|$)/i.test(cand) || /\/media-(video|audio)-/i.test(cand) || !!job.audioUrl;
-          if (isStream) {
-            const au = (job.audioUrl && (cand === cands[0] || /\/media-video-/i.test(cand))) ? job.audioUrl : undefined;
-            let paired = false;
-            // Cặp hình/tiếng rời KHÔNG mã hoá: tải song song theo chunk rồi ghép local —
-            // nhanh gấp nhiều lần ffmpeg kéo thẳng từ CDN (nó chỉ có 1 kết nối, bị bóp tốc).
-            if (au && !job.decKey) {
-              const tmpV = outPath + '.vt'; const tmpA = outPath + '.at';
-              try {
-                const hdrs = referer ? { Referer: referer } : {};
-                await downloadChunked(cand, tmpV, hdrs, (p) => { job.percent = p.percent; job.speed = p.speed; pushState(); }, (proc) => { job.proc = proc; });
-                await downloadChunked(au, tmpA, hdrs, null, (proc) => { job.proc = proc; });
-                await muxLocalFiles(tmpV, tmpA, outPath, (proc) => { job.proc = proc; });
-                paired = true;
-              } catch (e) {
-                if (/Đã tạm dừng/.test(e.message || '')) throw e;
-                grabLog({ kind: 'chunked-fallback', err: String(e.message || e).slice(0, 120) });
-              } finally { try { fs.unlinkSync(tmpV); } catch (_) {} try { fs.unlinkSync(tmpA); } catch (_) {} }
+      try {
+        for (const cand of cands) {
+          throwIfStopped(job);
+          setPhase(job, 'downloading', 0);
+          try {
+            const isStream = /\.(m3u8|mpd)(\?|$)/i.test(cand) || /\/media-(video|audio)-/i.test(cand) || !!job.audioUrl;
+            if (isStream) {
+              const au = (job.audioUrl && (cand === cands[0] || /\/media-video-/i.test(cand))) ? job.audioUrl : undefined;
+              let paired = false;
+              // Cặp hình/tiếng rời KHÔNG mã hoá: tải song song theo chunk rồi ghép local —
+              // nhanh gấp nhiều lần ffmpeg kéo thẳng từ CDN (nó chỉ có 1 kết nối, bị bóp tốc).
+              if (au && !job.decKey) {
+                const tmpV = workPath + '.vt'; const tmpA = workPath + '.at';
+                try {
+                  const hdrs = referer ? { Referer: referer } : {};
+                  await downloadChunked(cand, tmpV, hdrs, (p) => reportProgress(job, p), (proc) => { job.proc = proc; });
+                  throwIfStopped(job);
+                  await downloadChunked(au, tmpA, hdrs, null, (proc) => { job.proc = proc; });
+                  throwIfStopped(job);
+                  await muxLocalFiles(tmpV, tmpA, workPath, (proc) => { job.proc = proc; }, job);
+                  paired = true;
+                } catch (e) {
+                  if (jobStopped(job)) throw e;
+                  grabLog({ kind: 'chunked-fallback', err: String(e.message || e).slice(0, 120) });
+                } finally { try { fs.unlinkSync(tmpV); } catch (_) {} try { fs.unlinkSync(tmpA); } catch (_) {} }
+              }
+              if (!paired) await downloadPlaylist(cand, workPath, referer, (proc) => { job.proc = proc; }, au, (p) => reportProgress(job, p), job.decKey || undefined, job.ua || undefined);
+            } else {
+              await ks.downloadDirect(cand, workPath,
+                (p) => reportProgress(job, p),
+                (proc) => { job.proc = proc; },
+                job.ua ? { 'User-Agent': job.ua } : (referer ? { Referer: referer } : undefined));
+              throwIfStopped(job);
+              if (job.decKey) await decryptFile(workPath, job.decKey, referer, job);
             }
-            if (!paired) await downloadPlaylist(cand, outPath, referer, (proc) => { job.proc = proc; }, au, (p) => { job.percent = p.percent; pushState(); }, job.decKey || undefined, job.ua || undefined);
-          } else {
-            await ks.downloadDirect(cand, outPath,
-              (p) => { job.percent = p.percent; job.speed = p.speed; pushState(); },
-              (proc) => { job.proc = proc; },
-              job.ua ? { 'User-Agent': job.ua } : (referer ? { Referer: referer } : undefined));
-            if (job.decKey) await decryptFile(outPath, job.decKey, referer);
+            throwIfStopped(job);
+            setPhase(job, 'processing', job.percent >= 100 ? 0 : job.percent);
+            const v = await verifyDownload(workPath, job.minDur || 0);
+            throwIfStopped(job);
+            if (v.ok) {
+              if (badFile) { try { fs.unlinkSync(badFile); } catch (_) {} badFile = null; }
+              fs.renameSync(workPath, outPath);
+              file = outPath; break;
+            }
+            lastErr = new Error('Luồng tải về không đạt kiểm chứng: ' + v.reason);
+            if (!badFile) { badFile = workPath + '.bad'; try { fs.renameSync(workPath, badFile); } catch (_) { badFile = null; } }
+            else { try { fs.unlinkSync(workPath); } catch (_) {} }
+          } catch (e) {
+            try { fs.unlinkSync(workPath); } catch (_) {}
+            if (jobStopped(job)) throw e;
+            lastErr = e;
           }
-          const v = await verifyDownload(outPath, job.minDur || 0);
-          if (v.ok) { file = outPath; break; }
-          lastErr = new Error('Luồng tải về không đạt kiểm chứng: ' + v.reason);
-          if (!badFile) { badFile = outPath + '.bad'; try { fs.renameSync(outPath, badFile); } catch (_) { badFile = null; } }
-          else { try { fs.unlinkSync(outPath); } catch (_) {} }
-        } catch (e) {
-          lastErr = e;
-          try { fs.unlinkSync(outPath); } catch (_) {}
         }
-      }
-      if (!file) {
-        if (badFile && fs.existsSync(badFile)) {
-          try { fs.renameSync(badFile, outPath); } catch (_) {}
-          file = outPath; job.suspect = true;
-        } else throw lastErr || new Error('Không tải được video từ trang này');
+        if (!file) {
+          throwIfStopped(job);
+          if (badFile && fs.existsSync(badFile)) {
+            fs.renameSync(badFile, outPath);
+            badFile = null;
+            file = outPath; job.suspect = true;
+          } else throw lastErr || new Error('Không tải được video từ trang này');
+        }
+      } catch (e) {
+        // Lỗi/tạm dừng/hủy: dọn file .bad và .part, không rò rỉ nguyên một video rác.
+        if (badFile) try { fs.unlinkSync(badFile); } catch (_) {}
+        try { fs.unlinkSync(workPath); } catch (_) {}
+        throw e;
       }
     } else if (job.platform === 'bilibili') {
       // Engine Bilibili riêng (WBI + buvid khách) là đường chính; yt-dlp chỉ là dự phòng khi engine riêng rớt.
       const dlOpts = {
-        outDir, quality: job.quality || s.quality, audioOnly: job.audioOnly,
-        onProgress: (p) => { job.percent = p.percent; job.speed = p.speed; job.eta = p.eta; pushState(); },
+        outDir, quality: job.quality || s.quality, audioOnly: job.audioOnly, shouldStop,
+        onProgress: (p) => reportProgress(job, p),
         registerProc: (c) => { job.proc = c; },
-        log: (m) => { job.speed = m; pushState(); },
+        log: (m) => { job.speed = m; pushStateThrottled(); },
         onPreview: () => { job.previewOnly = true; },
       };
       try { file = await bili.download(job.url, dlOpts); }
       catch (eBili) {
+        if (jobStopped(job)) throw eBili; // tạm dừng/hủy không được rơi xuống fallback tải tiếp
         try { file = await ytdlp.download(job.url, { ...dlOpts, ...common }); }
-        catch (_) { throw eBili; }
+        catch (e2) { if (jobStopped(job)) throw e2; throw eBili; }
       }
     } else {
       file = await ytdlp.download(job.url, {
-        outDir, quality: job.quality || s.quality, audioOnly: job.audioOnly, ...common,
-        onProgress: (p) => { job.percent = p.percent; job.speed = p.speed; job.eta = p.eta; pushState(); },
+        outDir, quality: job.quality || s.quality, audioOnly: job.audioOnly, ...common, shouldStop,
+        onProgress: (p) => reportProgress(job, p),
         registerProc: (c) => { job.proc = c; },
       });
-      file = await ensurePlayable(file, job);
     }
+    throwIfStopped(job);
     // Chuẩn hoá codec cho MỌI đường tải (trước đây chỉ đường yt-dlp): file Hồng Quả
     // 1080p là bytevc1 — codec riêng của ByteDance, Windows Media Player và nhiều
     // trình phát phổ thông không mở được (dính thật trên VPS tối 07/12/2026: tải xong
     // mà WMP báo không phát được). ensurePlayable tự đo codec: chuẩn H.264/AAC thì
     // giữ nguyên, lệch mới chuyển mã; lỗi chuyển mã thì giữ file gốc, không mất tải.
     if (file && fs.existsSync(file)) file = await ensurePlayable(file, job);
+    throwIfStopped(job);
     if (!file || !fs.existsSync(file)) throw new Error('Tải xong nhưng không tìm thấy file kết quả — hãy thử tải lại');
     // Báo chất lượng đồng bộ mọi nguồn (trước đây chỉ Hongguo báo lúc lấy luồng):
     // đo cạnh ngắn của file thật — thấp hơn mức đã chọn thì ghi chú vào hàng đợi +
@@ -480,15 +651,34 @@ async function runJob(job) {
         try { const h = await probeHeight(file); if (h && h < job.quality) job.note = 'Chất lượng thực tế ' + h + 'p — thấp hơn mức ' + job.quality + 'p đã chọn (nguồn chỉ có đến vậy)'; } catch (_) {}
       }
     }
-    job.status = 'done'; job.percent = 100; job.file = file;
+    throwIfStopped(job);
+    job.status = 'done'; job.phase = ''; job.percent = 100; job.file = file;
     const item = { title: job.title, platform: job.platform, url: job.url, file, thumbnail: job.thumbnail || '', downloadedAt: new Date().toISOString(), seriesId: job.seriesId || null, suspect: !!job.suspect, suspectChecked: !!job.suspect, note: job.note || '' };
     addLibrary(item); addHistory({ ...item, ok: true });
   } catch (e) {
-    if (job.status === 'paused') { pushState(); return; }
-    job.status = 'error'; job.error = e.message || String(e);
-    addHistory({ title: job.title, platform: job.platform, url: job.url, ok: false, error: job.error, downloadedAt: new Date().toISOString() });
+    if (job._cancelReq || quitting) {
+      // Hủy: không vào Thư viện, không ghi lịch sử lỗi oan. File đích dở (nếu có
+      // từ bước xử lý sau tải) bị xoá; job đã bị gỡ khỏi hàng đợi bởi handler hủy.
+      if (file && job._cancelReq && !quitting) { try { fs.unlinkSync(file); } catch (_) {} }
+    } else if (job._pauseReq || job.status === 'paused') {
+      job.status = 'paused'; job.phase = ''; job.speed = ''; job.eta = '';
+    } else {
+      job.status = 'error'; job.phase = ''; job.error = friendlyJobError(e);
+      grabLog({ kind: 'job-error', platform: job.platform || '', err: String(e.message || e).slice(0, 200) });
+      addHistory({ title: job.title, platform: job.platform, url: job.url, ok: false, error: job.error, downloadedAt: new Date().toISOString() });
+    }
   } finally {
-    job.proc = null; running--; pump(); pushState();
+    job.proc = null; job._running = false; running--;
+    // Dọn file cookie khách khi không còn job nào cần tới nó nữa.
+    if (job.cookiesFile && /guest-cookies\.txt$/.test(job.cookiesFile)
+        && !queue.some((j) => j !== job && j.cookiesFile === job.cookiesFile && ['queued', 'downloading'].includes(j.status))) {
+      try { fs.unlinkSync(job.cookiesFile); } catch (_) {}
+    }
+    if (job._resumePending && job.status === 'paused' && queue.includes(job)) {
+      job._resumePending = false; job.status = 'queued'; job.error = '';
+    }
+    persistQueue();
+    pump(); pushState();
   }
 }
 function pump() {
@@ -500,9 +690,18 @@ function pump() {
   }
 }
 function enqueue(data) {
+  // Bấm tải cùng một tập/video 2 lần: job cũ còn trong hàng đợi thì dùng lại,
+  // không tạo job trùng id/trùng file đích ghi đè nhau.
+  if (data.id) {
+    const existing = queue.find((j) => j.id === data.id && ['queued', 'downloading', 'paused'].includes(j.status));
+    if (existing) { pushState(); return existing.id; }
+    // Job cũ đã xong/lỗi: tải lại được, nhưng cấp id mới để không trùng file đích
+    // với bản đã tải (file cũ chỉ bị thay khi bản mới tải + kiểm chứng xong).
+    if (queue.some((j) => j.id === data.id)) data = { ...data, id: data.id + '-r' + Date.now() };
+  }
   const job = { id: data.id || ('j' + Date.now() + Math.floor(Math.random() * 999)), status: 'queued', percent: 0, speed: '', eta: '', ...data };
   if (job.directUrl) grabLog({ kind: 'enqueue', platform: job.platform || '', page: truncUrl(job.url || ''), direct: truncUrl(job.directUrl), alts: (job.altUrls || []).map(truncUrl) });
-  queue.unshift(job); pump(); pushState();
+  queue.unshift(job); persistQueue(); pump(); pushState();
   return job.id;
 }
 
@@ -549,7 +748,7 @@ ipcMain.handle('hongguo-series', async (_e, id) => {
 // (v1_...) trả file MP4 360p TRỌN TẬP (đã kiểm chứng 29/11: tập 2 Ôn Dạ Triều Thấp
 // 123,5 giây, h264+aac) — không cần kênh app, không cần bắt luồng. Tập ngoài vùng
 // mở trả lỗi public_fallback_unavailable.
-ipcMain.handle('hongguo-fallback', async (_e, vid) => {
+async function hongguoFallbackUrl(vid) {
   const r = await fetch('https://hongguoduanju.com/api/video/protected/fallback-play-info', {
     method: 'POST',
     headers: { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36', 'Accept': 'application/json', 'Content-Type': 'application/json', 'Referer': 'https://hongguoduanju.com/' },
@@ -558,13 +757,15 @@ ipcMain.handle('hongguo-fallback', async (_e, vid) => {
   });
   const data = await r.json().catch(() => null);
   if (!r.ok || !data || !data.main_url) throw new Error('Kênh web dự phòng không cấp tập này' + (data && data.error ? ' (' + data.error + ')' : ''));
-  return { url: data.main_url };
-});
+  return data.main_url;
+}
+ipcMain.handle('hongguo-fallback', async (_e, vid) => ({ url: await hongguoFallbackUrl(vid) }));
 let hgApiReady = false;
-ipcMain.handle('hongguo-resolve', async (_e, seriesId, epN) => {
+function hongguoApiResolve(seriesId, epN) {
   if (!hgApiReady) { hongguoApi.init({ profilePath: path.join(dataDir(), 'hongguo-device.json'), logger: (e) => grabLog(e) }); hgApiReady = true; }
   return hongguoApi.getEpisodeStream(String(seriesId), epN);
-});
+}
+ipcMain.handle('hongguo-resolve', async (_e, seriesId, epN) => hongguoApiResolve(seriesId, epN));
 ipcMain.handle('get-state', () => snapshot());
 
 // Bilibili: engine riêng (WBI/buvid) là đường chính, yt-dlp là dự phòng — dùng chung cho mọi điểm kéo kênh/video.
@@ -765,9 +966,40 @@ ipcMain.handle('browse-grab', async (_e, url) => {
 });
 ipcMain.handle('enqueue-many', (_e, items) => { items.forEach((it) => enqueue(it)); return items.length; });
 
-ipcMain.handle('job-pause', (_e, id) => { const j = queue.find((x) => x.id === id); if (j && j.proc) { j.status = 'paused'; try { j.proc.kill('SIGTERM'); } catch (_) {} } pushState(); });
-ipcMain.handle('job-resume', (_e, id) => { const j = queue.find((x) => x.id === id); if (j && (j.status === 'paused' || j.status === 'error')) { j.status = 'queued'; j.error = ''; pump(); } pushState(); });
-ipcMain.handle('job-remove', (_e, id) => { const i = queue.findIndex((x) => x.id === id); if (i >= 0) { const j = queue[i]; if (j.proc) try { j.proc.kill('SIGTERM'); } catch (_) {} queue.splice(i, 1); } pushState(); });
+ipcMain.handle('job-pause', (_e, id) => {
+  const j = queue.find((x) => x.id === id);
+  if (j && (j.status === 'downloading' || j.status === 'queued')) {
+    // Đặt cờ TRƯỚC khi giết tiến trình: mọi await/fallback sau đó đều thấy cờ
+    // và dừng hẳn, kể cả pha chưa có proc (probe, verify, đo codec).
+    j._pauseReq = true; j.status = 'paused'; j.phase = ''; j.speed = ''; j.eta = '';
+    killJobProc(j);
+  }
+  persistQueue(); pushState();
+});
+ipcMain.handle('job-resume', (_e, id) => {
+  const j = queue.find((x) => x.id === id);
+  if (j && (j.status === 'paused' || j.status === 'error')) {
+    if (j._running) {
+      // Lượt cũ chưa kết thúc hẳn (đang dọn dẹp sau tạm dừng): xếp hàng chạy lại
+      // ngay khi lượt cũ xong, không chạy 2 runJob song song trên cùng job.
+      j._resumePending = true;
+    } else {
+      j._pauseReq = false; j._cancelReq = false;
+      j.status = 'queued'; j.error = ''; pump();
+    }
+  }
+  persistQueue(); pushState();
+});
+ipcMain.handle('job-remove', (_e, id) => {
+  const i = queue.findIndex((x) => x.id === id);
+  if (i >= 0) {
+    const j = queue[i];
+    j._cancelReq = true; j._resumePending = false;
+    killJobProc(j);
+    queue.splice(i, 1);
+  }
+  persistQueue(); pushState();
+});
 
 ipcMain.handle('follow-author', async (_e, { url, platform, name }) => {
   const authors = readJson('authors.json', []);
@@ -874,7 +1106,15 @@ function createWindow() {
   win = new BrowserWindow({
     width: 1240, height: 800, minWidth: 980, minHeight: 640,
     backgroundColor: '#161616', title: 'VidHoa',
-    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, webviewTag: true },
+    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true, webviewTag: true },
+  });
+  // Webview khách: ép sandbox, tắt Node, không preload — trang ngoài không chạm
+  // được vào máy dù renderer có khai thuộc tính gì đi nữa.
+  win.webContents.on('will-attach-webview', (_e, webPreferences) => {
+    delete webPreferences.preload;
+    webPreferences.nodeIntegration = false;
+    webPreferences.contextIsolation = true;
+    webPreferences.sandbox = true;
   });
   win.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
   win.on('closed', () => { win = null; });
@@ -884,6 +1124,10 @@ app.whenReady().then(() => {
   ytdlp.setBinDir(path.join(app.getPath('userData'), 'bin'));
   // Bắt media ở tầng mạng cho phiên lướt khách (Douyin/XHS/Kuaishou/Bilibili trong webview)
   const guestSes = session.fromPartition('persist:guest');
+  // Trang khách (Douyin/Bilibili/bất kỳ trang nào gõ vào thanh địa chỉ) xin
+  // camera/mic/vị trí/thông báo: từ chối mặc định, chỉ cho toàn màn hình.
+  guestSes.setPermissionRequestHandler((_wc, permission, cb) => cb(permission === 'fullscreen'));
+  guestSes.setPermissionCheckHandler((_wc, permission) => permission === 'fullscreen');
   guestSes.webRequest.onCompleted({ urls: ['*://*/*'] }, (details) => noteMedia(details.url));
   // Thu lại từ trình phát (bộ Hongguo bật protectedPlayback): trang xem tự tải file .webm
   // đã thu xuống — chặn ở đây để lưu vào chỗ của app rồi chuyển sang mp4 + kiểm chứng.
@@ -914,6 +1158,7 @@ app.whenReady().then(() => {
     (details, cb) => { details.requestHeaders.Referer = details.url.includes('byteimg.com') ? 'https://hongguoduanju.com/' : 'https://www.bilibili.com/'; cb({ requestHeaders: details.requestHeaders }); }
   );
   fs.mkdirSync(settings().downloadDir, { recursive: true });
+  loadQueue(); // hàng đợi dở từ lần mở trước, ở trạng thái tạm dừng
   createWindow();
   setTimeout(() => { checkUpdate(); }, 8000); // tự kiểm tra bản mới sau khi app mở ổn định
   // Kiểm tra lại mỗi 6 giờ khi app còn mở: trước đây chỉ kiểm tra đúng 1 lần lúc mở app,
@@ -923,3 +1168,10 @@ app.whenReady().then(() => {
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
 });
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
+// Đóng app: giết mọi tiến trình tải/xử lý đang chạy, không để ffmpeg/yt-dlp mồ côi
+// ghi file tiếp sau lưng. Hàng đợi đã lưu đĩa, mở lại app bấm tải tiếp là được.
+app.on('before-quit', () => {
+  quitting = true;
+  for (const j of queue) { j._cancelReq = true; killJobProc(j); }
+  persistQueue();
+});

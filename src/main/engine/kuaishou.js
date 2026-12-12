@@ -49,9 +49,13 @@ function downloadDirect(directUrl, dest, onProgress, registerProc, extraHeaders)
       });
       res.on('error', (e) => { out.destroy(); reject(e); });
       res.pipe(out);
-      out.on('finish', () => out.close(() => resolve(dest)));
+      out.on('finish', () => out.close(() => {
+        if (total && got < total) return reject(new Error('Luồng tải về chưa đủ dữ liệu (' + got + '/' + total + ' byte)'));
+        resolve(dest);
+      }));
       out.on('error', reject);
     });
+    req.setTimeout(45000, () => req.destroy(new Error('Hết thời gian chờ CDN')));
     req.on('error', reject);
     if (registerProc) registerProc({ kill: () => req.destroy(new Error('Đã tạm dừng')) });
   });

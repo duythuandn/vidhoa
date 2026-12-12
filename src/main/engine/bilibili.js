@@ -26,17 +26,19 @@ const DM_COVER_IMG_STR = 'QU5HTEUgKEludGVsLCBJbnRlbChSKSBVSEQgR3JhcGhpY3MgNjMwIC
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ---------------- HTTP helpers ----------------
-function rawGet(url, headers = {}) {
+function rawGet(url, headers = {}, registerReq) {
   return new Promise((resolve, reject) => {
     const req = https.get(url, { headers: { 'User-Agent': UA, Referer: REFERER, ...headers } }, (res) => {
       if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
         res.resume();
-        return resolve(rawGet(new URL(res.headers.location, url).toString(), headers));
+        return resolve(rawGet(new URL(res.headers.location, url).toString(), headers, registerReq));
       }
       const chunks = [];
       res.on('data', (c) => chunks.push(c));
       res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
+      res.on('error', reject);
     });
+    if (registerReq) registerReq(req);
     req.setTimeout(30000, () => req.destroy(new Error('Quá thời gian chờ khi gọi Bilibili')));
     req.on('error', reject);
   });
@@ -270,94 +272,147 @@ function pickStreams(d, quality) {
 }
 
 // Tải 1 luồng theo chunk Range 10MB — CDN Bilibili trả 567 cho request nguyên file từ ngoài Trung Quốc.
-async function downloadStream(urls, dest, onBytes, registerCancel) {
+// cancelState {cancelled, req}: tạm dừng/hủy từ hàng đợi phá request đang chạy và
+// chặn vòng lặp chunk — trước đây pha tải Bilibili không đăng ký proc nào nên
+// bấm Tạm dừng không có tác dụng gì.
+async function downloadStream(urls, dest, onBytes, cancelState) {
   let lastErr = null;
   for (const url of urls) {
+    if (cancelState && cancelState.cancelled) throw new Error('Đã tạm dừng');
     try {
-      await downloadOneUrl(url, dest, onBytes);
+      await downloadOneUrl(url, dest, onBytes, cancelState);
       return;
-    } catch (e) { lastErr = e; try { fs.unlinkSync(dest); } catch (_) {} }
+    } catch (e) {
+      if (cancelState && cancelState.cancelled) { try { fs.unlinkSync(dest); } catch (_) {} throw e; }
+      lastErr = e; try { fs.unlinkSync(dest); } catch (_) {}
+    }
   }
   throw lastErr || new Error('Không tải được luồng video từ CDN Bilibili');
 }
-async function downloadOneUrl(url, dest, onBytes) {
+async function downloadOneUrl(url, dest, onBytes, cancelState) {
   const CHUNK = 10 * 1024 * 1024;
   const cookie = await cookieHeader();
-  const out = fs.createWriteStream(dest);
+  // Ghi đồng bộ từng chunk (body đã nằm trong RAM): file trên đĩa luôn hoàn chỉnh
+  // tới byte cuối cùng đã nhận trước khi bước ghép đọc nó — bản cũ đóng write
+  // stream rồi return ngay, mux có thể đọc file chưa ghi xong.
+  fs.writeFileSync(dest, Buffer.alloc(0));
   let pos = 0; let total = 0;
-  try {
-    for (;;) {
-      const end = pos + CHUNK - 1;
-      const { status, headers, body } = await rawGet(url, { Cookie: cookie, Range: 'bytes=' + pos + '-' + end });
-      if (status === 200 && pos === 0) { // máy chủ bỏ qua Range — nhận cả file
-        out.write(body); pos = body.length; total = body.length;
-        if (onBytes) onBytes(pos, total);
-        break;
-      }
-      if (status !== 206) throw new Error('CDN Bilibili trả HTTP ' + status + ' khi tải');
-      const cr = /bytes \d+-\d+\/(\d+)/.exec(headers['content-range'] || '');
-      if (cr) total = parseInt(cr[1], 10);
-      out.write(body); pos += body.length;
+  for (;;) {
+    if (cancelState && cancelState.cancelled) throw new Error('Đã tạm dừng');
+    const end = pos + CHUNK - 1;
+    const { status, headers, body } = await rawGet(url, { Cookie: cookie, Range: 'bytes=' + pos + '-' + end },
+      cancelState ? (req) => { cancelState.req = req; } : undefined);
+    if (status === 200 && pos === 0) { // máy chủ bỏ qua Range — nhận cả file
+      total = parseInt(headers['content-length'] || '0', 10);
+      if (total && body.length < total) throw new Error('Luồng tải về chưa đủ dữ liệu (' + body.length + '/' + total + ' byte)');
+      fs.appendFileSync(dest, body); pos = body.length; total = total || body.length;
       if (onBytes) onBytes(pos, total);
-      if (!body.length || (total && pos >= total)) break;
-      if (body.length < CHUNK && !total) break;
+      break;
     }
-  } finally { out.end(); }
+    if (status !== 206) throw new Error('CDN Bilibili trả HTTP ' + status + ' khi tải');
+    const cr = /bytes \d+-\d+\/(\d+)/.exec(headers['content-range'] || '');
+    if (cr) total = parseInt(cr[1], 10);
+    if (!body.length) {
+      if (total && pos < total) throw new Error('Luồng tải về bị đứt giữa chừng (' + pos + '/' + total + ' byte)');
+      break;
+    }
+    fs.appendFileSync(dest, body); pos += body.length;
+    if (onBytes) onBytes(pos, total);
+    if (total && pos >= total) break;
+    if (body.length < CHUNK && !total) break;
+  }
   if (!pos) throw new Error('Luồng tải về rỗng');
+  if (total && pos < total) throw new Error('Luồng tải về chưa đủ dữ liệu (' + pos + '/' + total + ' byte)');
 }
 
 async function download(url, opts) {
   const { outDir, quality = 1080, audioOnly = false, onProgress, registerProc, log } = opts;
   const ytdlp = require('./ytdlp');
   fs.mkdirSync(outDir, { recursive: true });
+  // Đăng ký tay cầm hủy NGAY từ đầu (kể cả lúc probe/lấy luồng) để Tạm dừng/Hủy
+  // ở hàng đợi luôn có tác dụng; lúc ghép, mux đăng ký tiến trình ffmpeg thay thế.
+  const cancelState = { cancelled: false, req: null };
+  if (registerProc) registerProc({ kill: () => { cancelState.cancelled = true; if (cancelState.req) { try { cancelState.req.destroy(new Error('Đã tạm dừng')); } catch (_) {} } } });
+  const throwIfCancelled = () => { if (cancelState.cancelled) throw new Error('Đã tạm dừng'); };
   const info = await probe(url);
+  throwIfCancelled();
   if (!info.cid) throw new Error('Video này không có luồng phát (có thể đã bị xoá hoặc giới hạn vùng)');
   const streams = await getStreams(info.id, info.cid, quality, (info.pages && info.pages[0] && info.pages[0].duration) || info.duration);
+  throwIfCancelled();
   if (streams.preview && opts.onPreview) { try { opts.onPreview(); } catch (_) {} }
   const safe = (info.title || info.id).replace(/[\\/:*?"<>|]/g, '').slice(0, 80).trim() || info.id;
   const finalPath = path.join(outDir, safe + ' [' + info.id + '].mp4');
   const tmpV = finalPath + '.video.tmp';
   const tmpA = finalPath + '.audio.tmp';
+  // Ghép vào file .part rồi mới đổi tên đè file đích: ghép lỗi/tạm dừng không
+  // phá file tốt đã tải từ lần trước, và không để lại file dở trong thư mục tải.
+  const partPath = finalPath + '.part.mp4';
   let doneBytes = 0; let totalBytes = 0;
   const report = () => { if (onProgress && totalBytes) onProgress({ percent: Math.min(99, (doneBytes / totalBytes) * 100), speed: '', eta: '', filename: finalPath }); };
   try {
     if (audioOnly) {
       if (!streams.audio) throw new Error('Video này không có luồng tiếng riêng');
-      await downloadStream(streams.audio.urls, tmpA, (n, t) => { doneBytes = n; totalBytes = t; report(); });
+      await downloadStream(streams.audio.urls, tmpA, (n, t) => { doneBytes = n; totalBytes = t; report(); }, cancelState);
+      throwIfCancelled();
       const ff = await ytdlp.ensureFfmpeg(log);
-      await mux([tmpA], finalPath.replace(/\.mp4$/, '.mp3'), ff, registerProc, true);
-      return finalPath.replace(/\.mp4$/, '.mp3');
+      const mp3Path = finalPath.replace(/\.mp4$/, '.mp3');
+      const mp3Part = mp3Path + '.part.mp3';
+      try {
+        await mux([tmpA], mp3Part, ff, registerProc, true, onProgress);
+        throwIfCancelled();
+        fs.renameSync(mp3Part, mp3Path);
+      } catch (e) { try { fs.unlinkSync(mp3Part); } catch (_) {} throw e; }
+      return mp3Path;
     }
     const jobs = [];
     if (streams.video) jobs.push({ s: streams.video, dest: tmpV, got: 0, tot: 0 });
     if (streams.audio) jobs.push({ s: streams.audio, dest: tmpA, got: 0, tot: 0 });
     for (const j of jobs) {
+      throwIfCancelled();
       await downloadStream(j.s.urls, j.dest, (n, t) => {
         j.got = n; if (t) j.tot = t;
         doneBytes = jobs.reduce((a, x) => a + x.got, 0);
         totalBytes = jobs.reduce((a, x) => a + (x.tot || x.got), 0);
         report();
-      });
+      }, cancelState);
     }
+    throwIfCancelled();
     const ff = await ytdlp.ensureFfmpeg(log);
     const inputs = jobs.map((j) => j.dest);
-    await mux(inputs, finalPath, ff, registerProc, false);
+    try {
+      await mux(inputs, partPath, ff, registerProc, false, onProgress);
+      throwIfCancelled();
+      fs.renameSync(partPath, finalPath);
+    } catch (e) { try { fs.unlinkSync(partPath); } catch (_) {} throw e; }
     return finalPath;
   } finally {
     for (const f of [tmpV, tmpA]) try { fs.unlinkSync(f); } catch (_) {}
   }
 }
-function mux(inputs, out, ff, registerProc, audioOnly) {
+function mux(inputs, out, ff, registerProc, audioOnly, onProgress) {
   return new Promise((resolve, reject) => {
     const args = ['-y'];
     for (const i of inputs) args.push('-i', i);
     if (audioOnly) args.push('-vn', '-c:a', 'libmp3lame', '-q:a', '2');
     else args.push('-c', 'copy');
     args.push(out);
+    // Báo giai đoạn xử lý + % ghép thật (Duration/time của ffmpeg) cho hàng đợi.
+    if (onProgress) onProgress({ percent: 0, phase: 'processing', speed: '', eta: '' });
     const child = spawn(ff, args, { stdio: ['ignore', 'ignore', 'pipe'] });
     if (registerProc) registerProc(child);
-    let err = '';
-    child.stderr.on('data', (d) => { err += d; });
+    let err = ''; let durSec = 0; let lastPct = -1;
+    child.stderr.on('data', (d) => {
+      err += d;
+      if (!onProgress) return;
+      const s = d.toString();
+      const dm = /Duration: (\d+):(\d+):([\d.]+)/g;
+      let m; while ((m = dm.exec(s))) durSec = Math.max(durSec, (+m[1]) * 3600 + (+m[2]) * 60 + parseFloat(m[3]));
+      if (!durSec) return;
+      const tm = /time=(\d+):(\d+):([\d.]+)/.exec(s);
+      if (!tm) return;
+      const pct = Math.min(99, Math.floor((((+tm[1]) * 3600 + (+tm[2]) * 60 + parseFloat(tm[3])) / durSec) * 100));
+      if (pct !== lastPct) { lastPct = pct; onProgress({ percent: pct, phase: 'processing', speed: '', eta: '' }); }
+    });
     child.on('error', reject);
     child.on('close', (code) => (code === 0 ? resolve() : reject(new Error('Ghép hình+tiếng thất bại (ffmpeg lỗi ' + code + ')'))));
   });
