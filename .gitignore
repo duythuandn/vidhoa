@@ -2,3 +2,9 @@ node_modules/
 dist/
 *.log
 .DS_Store
+# Du lieu cuc bo cua nguoi dung — khong bao gio commit
+authors.json
+queue.json
+guest-cookies.txt
+*.part
+*.bad
