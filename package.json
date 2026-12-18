@@ -76,5 +76,5 @@
     "start": "electron .",
     "test:engine": "node test/test-engine.js"
   },
-  "version": "1.10.0"
+  "version": "1.10.1"
 }
