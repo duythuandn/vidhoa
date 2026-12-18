@@ -50,8 +50,8 @@ async function doProbe() {
   }
   // Hongguo: yt-dlp không có bộ bóc cho trang này — link dán vào phải đi đường kho Hongguo
   // (mở trang xem trong phiên khách, bắt luồng thật, qua cổng kiểm chứng) như nút tải tập.
-  const hgUrl = (text.match(/https?:\/\/[^\s]+/g) || []).find((u) => /hongguoduanju\.com\/player\//i.test(u));
-  if (hgUrl) { handleHongguoLink(hgUrl.replace(/[)\].,]+$/, '')); return; }
+  const hg = hgLinkParse(text);
+  if (hg) { handleHongguoLink(hg); return; }
   const btn = $('#paste-btn'); btn.disabled = true; btn.textContent = 'Đang phân tích...';
   $('#probe-result').innerHTML = '<p class="empty">Đang phân tích link (lần đầu có thể lâu vì tải engine)...</p>';
   waitShow('Đang phân tích link…');
@@ -63,10 +63,14 @@ async function doProbe() {
     // Douyin: yt-dlp bị chặn ở dấu vân tay request (dù có cookie) — đường sống là mở video
     // trong Lướt web (Chromium khách thật) rồi bắt luồng. Tự chuyển qua đó, khỏi bắt người dùng tự tìm.
     const dyM = /douyin\.com/i.test(text) ? (/[?&](?:modal_id|aweme_id)=(\d+)/.exec(text) || /douyin\.com\/video\/(\d+)/.exec(text)) : null;
-    if (dyM) {
+    // Link rút gọn v.douyin.com (dạng share từ app Douyin) không có mã số trong link —
+    // mở nguyên link gốc trong Lướt web, trình duyệt tự chuyển hướng tới trang video.
+    const dyUrl = dyM ? 'https://www.douyin.com/video/' + dyM[1]
+      : ((text.match(/https?:\/\/[^\s]+/g) || []).find((u) => /douyin\.com/i.test(u)) || '').replace(/[)\].,]+$/, '');
+    if (dyUrl) {
       $('#probe-result').innerHTML = '';
       showView('browser');
-      bwOpen('https://www.douyin.com/video/' + dyM[1]);
+      bwOpen(dyUrl);
       toast('Douyin chặn đường bóc link trực tiếp — đã mở video trong Lướt web. Chờ video chạy rồi bấm "⬇ Tải video ở trang này" (app tự thử bắt luồng sau vài giây).', 8000);
       setTimeout(() => { const b = $('#bw-grab'); if (b && !b.disabled && $('#view-browser').classList.contains('active')) b.click(); }, 9000);
       return;
@@ -75,11 +79,26 @@ async function doProbe() {
   } finally { waitHide(); btn.disabled = false; btn.textContent = '↓ Kéo về'; }
 }
 
+// Đọc link Hồng Quả mọi dạng khách hay dán: /player/<id>[/<vid>] và /detail?series_id=<id>
+// (link chia sẻ từ web/app thường là dạng detail — khách báo 18/12/2026 dán vào không mở
+// được vì app chỉ nhận dạng player, rơi xuống yt-dlp báo không hỗ trợ).
+function hgLinkParse(text) {
+  const urls = String(text || '').match(/https?:\/\/[^\s]+/g) || [];
+  for (const raw of urls) {
+    const u = raw.replace(/[)\].,]+$/, '');
+    if (!/hongguoduanju\.com/i.test(u)) continue;
+    let m = /\/player\/(\d{10,})(?:\/(v[01]_[A-Za-z0-9_-]+))?/.exec(u);
+    if (m) return { seriesId: m[1], vid: m[2] || '' };
+    m = /[?&]series_id=(\d{10,})/.exec(u);
+    if (m) return { seriesId: m[1], vid: '' };
+  }
+  return null;
+}
+
 // Link Hongguo dán ở Trang chủ: link cả bộ -> mở trang bộ; link 1 tập -> thẻ tải tập đó.
-async function handleHongguoLink(url) {
-  const m = /\/player\/(\d{10,})(?:\/(v[01]_[A-Za-z0-9_-]+))?/.exec(url);
-  if (!m) { toast('Link Hongguo này chưa đọc được'); return; }
-  const seriesId = m[1]; const vid = m[2] || '';
+async function handleHongguoLink(hg) {
+  const seriesId = hg.seriesId; const vid = hg.vid || '';
+  const url = 'https://hongguoduanju.com/player/' + seriesId + (vid ? '/' + vid : '');
   if (!vid) { openHgSeries(seriesId); toast('Đã mở bộ phim Hongguo — chọn tập để tải'); return; }
   $('#probe-result').innerHTML = '<p class="empty">Đang đọc thông tin tập phim…</p>';
   let title = 'Phim ngắn Hongguo'; let epTitle = 'Tập phim'; let cover = ''; let ep = null; let prot = false;
@@ -374,7 +393,7 @@ async function loadCatalog(reset) {
     $('#cat-more').classList.toggle('hidden', !catHasNext);
     $$('#catalog-grid [data-season]').forEach((c) => { if (!c._bound) { c._bound = true; c.addEventListener('click', () => openSeason(+c.dataset.season)); } });
   } catch (e) {
-    if (reset) $('#catalog-grid').innerHTML = '<p class="empty status-err">Không tải được kho phim: ' + esc(e.message) + '</p>';
+    if (reset) $('#catalog-grid').innerHTML = '<p class="empty status-err">Không tải được kho phim: ' + esc(String(e.message || e).replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/, '')) + '</p>';
   }
 }
 async function openSeason(seasonId) {
@@ -409,7 +428,7 @@ async function loadPopular(reset) {
       toast('Đã thêm vào hàng đợi tải: ' + c.dataset.title);
     }); } });
   } catch (e) {
-    if (reset) $('#popular-grid').innerHTML = '<p class="empty status-err">Không tải được video hot: ' + esc(e.message) + '</p>';
+    if (reset) $('#popular-grid').innerHTML = '<p class="empty status-err">Không tải được video hot: ' + esc(String(e.message || e).replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/, '')) + '</p>';
   }
 }
 $('#pop-more').addEventListener('click', () => { popPage += 1; loadPopular(false); });
@@ -648,6 +667,18 @@ function fmtPlay(n) { n = +n || 0; if (n >= 10000) return (n / 10000).toFixed(1)
 async function doGlobalSearch() {
   const q = $('#gq').value.trim();
   if (!q) { toast('Nhập tên phim để tìm'); return; }
+  // Khách hay dán nguyên link Hồng Quả vào ô tìm — mở thẳng bộ phim thay vì đem link đi
+  // tìm kiếm (máy chủ Hồng Quả chặn truy vấn dạng URL, trả HTTP 444 — khách báo 18/12/2026).
+  const hg = hgLinkParse(q);
+  if (hg) { openHgSeries(hg.seriesId); toast('Đã mở bộ phim Hongguo — chọn tập để tải'); return; }
+  // Dán link nền tảng khác vào ô tìm cũng vậy: chuyển sang ô dán link xử lý như thường,
+  // thay vì đem nguyên URL đi tìm kiếm ra kết quả rác/lỗi.
+  if (/https?:\/\/[^\s]+/i.test(q)) {
+    const inp = $('#paste-input'); inp.value = q;
+    inp.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    doProbe();
+    return;
+  }
   $('#search-results').classList.remove('hidden');
   $('#home-browse').classList.add('hidden');
   $('#sr-hg').innerHTML = '<p class="empty">Đang tìm trên Hồng Quả…</p>';
@@ -658,12 +689,12 @@ async function doGlobalSearch() {
     const items = r.items || [];
     $('#sr-hg').innerHTML = items.length ? items.map(hgCardHtml).join('') : '<p class="empty">Không thấy trên Hồng Quả.</p>';
     $$('#sr-hg [data-hg]').forEach((c) => c.addEventListener('click', () => openHgSeries(c.dataset.hg)));
-  }).catch((e) => { $('#sr-hg').innerHTML = '<p class="empty status-err">Hồng Quả lỗi: ' + esc(e.message) + '</p>'; });
+  }).catch((e) => { $('#sr-hg').innerHTML = '<p class="empty status-err">Hồng Quả lỗi: ' + esc(String(e.message || e).replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/, '')) + '</p>'; });
   window.api.xifanSearch(q, 1).then((r) => {
     const items = r.items || [];
     $('#sr-xf').innerHTML = items.length ? items.map(xfCardHtml).join('') : '<p class="empty">Không thấy trên Tây Phạn.</p>';
     $$('#sr-xf [data-xf]').forEach((c) => c.addEventListener('click', () => { const [src, id] = c.dataset.xf.split(':'); openXfSeries(src, id); }));
-  }).catch((e) => { $('#sr-xf').innerHTML = '<p class="empty status-err">Tây Phạn lỗi: ' + esc(e.message) + '</p>'; });
+  }).catch((e) => { $('#sr-xf').innerHTML = '<p class="empty status-err">Tây Phạn lỗi: ' + esc(String(e.message || e).replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/, '')) + '</p>'; });
   window.api.biliSearch(q).then((r) => {
     if ((r.bangumi || []).length) {
       $('#sr-bb-h').style.display = '';
@@ -681,7 +712,7 @@ async function doGlobalSearch() {
         const r2 = await window.api.probeLink('https://www.bilibili.com/video/' + c.dataset.bvid); if (r2.kind === 'channel') openSeries(r2); else renderProbeVideo(r2);
       } catch (e) { toast(e.message); }
     }));
-  }).catch((e) => { $('#sr-bv').innerHTML = '<p class="empty status-err">Bilibili lỗi: ' + esc(e.message) + '</p>'; });
+  }).catch((e) => { $('#sr-bv').innerHTML = '<p class="empty status-err">Bilibili lỗi: ' + esc(String(e.message || e).replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/, '')) + '</p>'; });
 }
 $('#gq-btn').addEventListener('click', doGlobalSearch);
 $('#gq').addEventListener('keydown', (e) => { if (e.key === 'Enter') doGlobalSearch(); });
@@ -746,7 +777,7 @@ async function hgLoadPage(reset) {
     $$('#hg-grid [data-hg]').forEach((c) => { if (!c.dataset.bound) { c.dataset.bound = '1'; c.addEventListener('click', () => openHgSeries(c.dataset.hg)); } });
     more.style.display = hgCat.page < hgCat.totalPages ? '' : 'none';
   } catch (e) {
-    if (reset) grid.innerHTML = '<p class="empty status-err">Không tải được Hongguo: ' + esc(e.message) + '</p>';
+    if (reset) grid.innerHTML = '<p class="empty status-err">Không tải được Hongguo: ' + esc(String(e.message || e).replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/, '')) + '</p>';
     else toast('Không tải thêm được: ' + e.message);
     more.style.display = 'none';
   } finally { hgCat.loading = false; }
@@ -819,7 +850,7 @@ async function openHgSeries(id) {
       if (!picked.length) return toast('Chưa chọn tập nào');
       dlEps(picked);
     };
-  } catch (e) { $('#series-head').innerHTML = '<p class="empty status-err">Không mở được bộ này: ' + esc(e.message) + '</p>'; }
+  } catch (e) { $('#series-head').innerHTML = '<p class="empty status-err">Không mở được bộ này: ' + esc(String(e.message || e).replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/, '')) + '</p>'; }
 }
 // Nhãn tiếng Việt cho thẻ thể loại Trung (chỉ đổi chữ hiển thị, tên gốc vẫn gửi cho API)
 const VI_CAT = { '都市': 'Đô thị', '青春': 'Thanh xuân', '现代言情': 'Ngôn tình hiện đại', '豪门': 'Hào môn', '大女主': 'Nữ cường', '逆袭': 'Nghịch tập', '打脸虐渣': 'Vả mặt tra nam', '穿越': 'Xuyên không', '推荐': 'Đề xuất', '情节': 'Tình tiết', '角色': 'Nhân vật', '主题': 'Chủ đề', '最新': 'Mới nhất', '精选': 'Tuyển chọn', '女帝': 'Nữ đế', '民国': 'Dân quốc', '萌宝': 'Bảo bảo', '超能': 'Siêu năng', '甜宠': 'Ngọt sủng', '种田': 'Điền văn', '豪门恩怨': 'Hào môn ân oán', '求生': 'Sinh tồn', '古代': 'Cổ đại', '古装': 'Cổ trang', '历史': 'Lịch sử', '悬疑': 'Hồi hộp', '虐恋': 'Ngược luyến', '婚恋': 'Hôn nhân', '总裁': 'Tổng tài', '战神': 'Chiến thần', '神医': 'Thần y', '重生': 'Trọng sinh', '复仇': 'Báo thù', '宫斗': 'Cung đấu', '宅斗': 'Trạch đấu', '家庭': 'Gia đình', '女性成长': 'Nữ trưởng thành', '职场': 'Công sở', '校园': 'Học đường', '武侠': 'Võ hiệp', '仙侠': 'Tiên hiệp', '玄幻': 'Huyền huyễn', '科幻': 'Khoa học viễn tưởng', '恐怖': 'Kinh dị', '喜剧': 'Hài hước', '爱情': 'Tình cảm', '现代': 'Hiện đại', '年代': 'Niên đại', '乡村': 'Nông thôn', '赘婿': 'Ở rể', '修仙': 'Tu tiên', '系统': 'Hệ thống', '无敌': 'Vô địch', '热血': 'Nhiệt huyết', '现言': 'Ngôn tình hiện đại', '古言': 'Ngôn tình cổ đại', '闪婚': 'Cưới chớp nhoáng', '先婚后爱': 'Cưới trước yêu sau', '破镜重圆': 'Gương vỡ lại lành', '追妻': 'Truy thê', '马甲': 'Giấu thân phận', '世情': 'Thế tình', '情感流': 'Tình cảm', '2D漫': 'Truyện 2D', '漫剧': 'Truyện kịch', '动态漫': 'Truyện động', '草根逆袭': 'Nghịch tập', '大男主': 'Nam cường', '奇幻': 'Kỳ ảo', '末世': 'Mạt thế', '灵异': 'Linh dị', '犯罪': 'Tội phạm', '谍战': 'Điệp chiến', '军旅': 'Quân đội', '商战': 'Thương chiến', '医术': 'Y thuật', '风水': 'Phong thuỷ', '鉴宝': 'Giám bảo', '赌石': 'Đổ thạch', '娱乐圈': 'Giới giải trí', '电竞': 'Esports', '体育': 'Thể thao', '美食': 'Ẩm thực', '旅游': 'Du lịch', '宠物': 'Thú cưng', '动物': 'Động vật', '亲情': 'Tình thân', '友情': 'Tình bạn', '成长': 'Trưởng thành', '励志': 'Nghị lực', '正能量': 'Tích cực', '现实': 'Hiện thực', '社会': 'Xã hội', '伦理': 'Luân lý', '婆媳': 'Mẹ chồng nàng dâu', '离婚': 'Ly hôn', '再婚': 'Tái hôn', '带球跑': 'Mang thai bỏ trốn', '替嫁': 'Cưới thay', '冲喜': 'Cưới xung hỷ', '和离': 'Hoà ly', '嫡女': 'Đích nữ', '庶女': 'Thứ nữ', '王妃': 'Vương phi', '皇后': 'Hoàng hậu', '太子': 'Thái tử', '将军': 'Tướng quân', '首富': 'Người giàu nhất', '神豪': 'Thần hào', '龙王': 'Long vương', '战王': 'Chiến vương', '医妃': 'Y phi', '毒妃': 'Độc phi', '农女': 'Nông nữ', '弃妃': 'Phế phi', '嫡妃': 'Đích phi', '最新短剧': 'Mới nhất', '反派': 'Phản diện', '寻亲': 'Tìm người thân', '读心术': 'Đọc tâm trí', '律政': 'Luật pháp', '宫女': 'Cung nữ', '职场商战': 'Công sở thương chiến', '古装仙侠': 'Cổ trang tiên hiệp', '权谋': 'Quyền mưu', '追夫火葬场': 'Truy phu', '青梅竹马': 'Thanh mai trúc mã', '仿真人动态漫': 'Truyện động chân thực', '神话': 'Thần thoại', '女高手下山': 'Nữ cao thủ xuống núi', '竞赛': 'Thi đấu', '欢喜冤家': 'Oan gia vui vẻ', '年代剧': 'Kịch niên đại', '偷听心声': 'Nghe lén tiếng lòng', '废柴': 'Phế sài', '公主': 'Công chúa', '古穿今': 'Xưa xuyên nay', '亲情剧': 'Kịch tình thân', '致富': 'Làm giàu', '奇幻脑洞': 'Kỳ ảo sáng tạo', '强者回归': 'Cường giả trở về', '现代奇幻': 'Kỳ ảo hiện đại', '毒士': 'Độc sĩ', '追妻火葬场': 'Truy thê', '小人物': 'Người nhỏ bé', '弃少': 'Thiếu gia bị bỏ', '功夫': 'Kungfu', '小说漫': 'Truyện tiểu thuyết', '玄学': 'Huyền học', '玄幻仙侠': 'Huyền huyễn tiên hiệp', '轻松': 'Nhẹ nhàng', '包租公': 'Chủ trọ', '戏曲歌舞': 'Hí kịch ca vũ', '民国剧': 'Kịch dân quốc', '迪化': 'Tự suy diễn', '战争': 'Chiến tranh', '替身': 'Thế thân', '原配': 'Chính thất', '神眼': 'Thần nhãn', '长生': 'Trường sinh', '暗恋': 'Thầm yêu', '换亲': 'Đổi hôn', '抗战谍战': 'Kháng chiến điệp báo', '电视剧': 'Phim truyền hình', '穿越时空': 'Xuyên thời không', '高手下山': 'Cao thủ xuống núi', '真假千金': 'Thiên kim thật giả', '中年婚恋': 'Hôn nhân trung niên', '空间': 'Không gian', '错认': 'Nhận nhầm', '厨神': 'Thần bếp', '家庭主妇': 'Nội trợ', '女总裁': 'Nữ tổng tài', '虐渣': 'Ngược tra', '今古连通': 'Xưa nay liên thông', '电影': 'Điện ảnh', '3D漫': 'Truyện 3D', '古代言情': 'Ngôn tình cổ đại', '师生情': 'Tình thầy trò', '千金': 'Thiên kim', '沙雕漫': 'Truyện hài nhảm', '婚姻': 'Hôn nhân', '家国情仇': 'Ân oán gia quốc', '中年': 'Trung niên', '综艺': 'Tạp kỹ', '传承觉醒': 'Truyền thừa thức tỉnh', '功夫武打': 'Võ thuật', '团宠': 'Đoàn sủng', '情感': 'Tình cảm', '后悔流': 'Hối hận', '集数': 'Theo số tập' };
@@ -844,7 +875,7 @@ async function xfLoadPage(reset) {
     $$('#xf-grid [data-xf]').forEach((c) => { if (!c.dataset.bound) { c.dataset.bound = '1'; c.addEventListener('click', () => { const [src, id] = c.dataset.xf.split(':'); openXfSeries(src, id); }); } });
     more.style.display = xfCat.hasMore ? '' : 'none';
   } catch (e) {
-    if (reset) grid.innerHTML = '<p class="empty status-err">Không tải được Tây Phạn: ' + esc(e.message) + '</p>';
+    if (reset) grid.innerHTML = '<p class="empty status-err">Không tải được Tây Phạn: ' + esc(String(e.message || e).replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/, '')) + '</p>';
     more.style.display = 'none';
   } finally { xfCat.loading = false; }
 }
@@ -859,7 +890,7 @@ async function loadXifan() {
     xfCat.cat = cats[0];
     const mb = $('#xf-more'); if (mb) mb.addEventListener('click', () => xfLoadPage(false));
     xfLoadPage(true);
-  } catch (e) { $('#xf-grid').innerHTML = '<p class="empty status-err">Không tải được Tây Phạn: ' + esc(e.message) + '</p>'; }
+  } catch (e) { $('#xf-grid').innerHTML = '<p class="empty status-err">Không tải được Tây Phạn: ' + esc(String(e.message || e).replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/, '')) + '</p>'; }
 }
 async function xfDownloadEpisodes(d, eps) {
   const locked = eps.filter((e) => !e.unlock).length;
@@ -914,7 +945,7 @@ async function openXfSeries(source, id) {
       if (!picked.length) return toast('Chưa chọn tập nào');
       xfDownloadEpisodes(d, picked);
     };
-  } catch (e) { $('#series-head').innerHTML = '<p class="empty status-err">Không mở được bộ này: ' + esc(e.message) + '</p>'; }
+  } catch (e) { $('#series-head').innerHTML = '<p class="empty status-err">Không mở được bộ này: ' + esc(String(e.message || e).replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/, '')) + '</p>'; }
 }
 
 // ---------- Hà Mã （河马剧场） ----------
@@ -939,14 +970,14 @@ async function loadHema() {
         const items = t.kind === 'col' ? hmHomeData.columns[t.idx].items : (await window.api.hemaBrowse(t.id)).items;
         grid.innerHTML = items.map(hmCardHtml).join('') || '<p class="empty">Chưa có dữ liệu ở mục này.</p>';
         hmBindCards();
-      } catch (e) { grid.innerHTML = '<p class="empty status-err">Không tải được Hà Mã: ' + esc(e.message) + '</p>'; }
+      } catch (e) { grid.innerHTML = '<p class="empty status-err">Không tải được Hà Mã: ' + esc(String(e.message || e).replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/, '')) + '</p>'; }
     };
     $$('#hm-tabs [data-hmtab]').forEach((b) => b.addEventListener('click', () => {
       $$('#hm-tabs [data-hmtab]').forEach((x) => x.classList.toggle('sel', x === b));
       showTab(tabs[+b.dataset.hmtab]);
     }));
     if (tabs.length) showTab(tabs[0]);
-  } catch (e) { $('#hm-grid').innerHTML = '<p class="empty status-err">Không tải được Hà Mã: ' + esc(e.message) + '</p>'; }
+  } catch (e) { $('#hm-grid').innerHTML = '<p class="empty status-err">Không tải được Hà Mã: ' + esc(String(e.message || e).replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/, '')) + '</p>'; }
 }
 async function hmDownloadEpisodes(d, eps) {
   for (const ep of eps) {
@@ -991,7 +1022,7 @@ async function openHmSeries(id) {
       if (!picked.length) return toast('Chưa chọn tập nào');
       hmDownloadEpisodes(d, picked);
     };
-  } catch (e) { $('#series-head').innerHTML = '<p class="empty status-err">Không mở được bộ này: ' + esc(e.message) + '</p>'; }
+  } catch (e) { $('#series-head').innerHTML = '<p class="empty status-err">Không mở được bộ này: ' + esc(String(e.message || e).replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/, '')) + '</p>'; }
 }
 
 function hgPickCands(net, since) {
